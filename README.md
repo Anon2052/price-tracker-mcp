@@ -1,6 +1,6 @@
 # price-tracker-mcp
 
-[![price-tracker-mcp MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/dev.ioconnex/price-tracker-mcp/badges/score.svg)](https://glama.ai/mcp/connectors/dev.ioconnex/price-tracker-mcp)
+[![price-tracker-mcp MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/dev.ioconnex/price-tracker-mcp/badges/score.svg)](https://glama.ai/mcp/connectors/dev.ioconnex/price-tracker-mcp) [![Price Tracker MCP on mcprush](https://mcprush.com/badge/ioconnex-price-tracker-mcp/score.svg)](https://mcprush.com/to/ioconnex-price-tracker-mcp?ref=badge)
 
 Price checking + affiliate link MCP server (streamable HTTP) + REST API. Connector #3 in the monetized connector portfolio.
 
