@@ -1,5 +1,7 @@
 # price-tracker-mcp
 
+[![price-tracker-mcp MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/dev.ioconnex/price-tracker-mcp/badges/score.svg)](https://glama.ai/mcp/connectors/dev.ioconnex/price-tracker-mcp)
+
 Price checking + affiliate link MCP server (streamable HTTP) + REST API. Connector #3 in the monetized connector portfolio.
 
 ## Tools
