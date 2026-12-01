@@ -422,6 +422,19 @@ def build_discovery_manifest() -> dict:
             "rest_path": rest_path,
             "description": TOOL_DESCRIPTIONS.get(tool, tool),
         }
+    # One entry per REST path in REST_TOOL_MAP (the /paid/* aliases ride
+    # along — they are real servable paths). Prices come from
+    # tool_price_usdc(), never a duplicated price table.
+    resources = [
+        {
+            "type": "http",
+            "path": rest_path,
+            "method": "POST",
+            "tool": tool,
+            "price_usdc": str(tool_price_usdc(tool)),
+        }
+        for rest_path, tool in REST_TOOL_MAP.items()
+    ]
     networks: list[dict] = []
     for name in requested_networks():
         if name == NETWORK:
@@ -464,6 +477,7 @@ def build_discovery_manifest() -> dict:
         },
         "networks": networks,
         "tools": tools,
+        "resources": resources,
         "legal": {
             "terms": "/legal/terms",
             "privacy": "/legal/privacy",
@@ -578,7 +592,11 @@ _PRODUCT_URL = "https://www.example.com/product"
 #: ``output_schema`` / ``output_example`` describe the tool's return value.
 _BAZAAR_TOOLS: dict[str, dict] = {
     "check_price": {
-        "description": "Check the current price of a product page.",
+        "description": (
+            "Check the current price of one specific product page. Reads "
+            "only that page's own listed price; it does not search other "
+            "stores or compare offers — use find_best_price for that."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {"url": {"type": "string"}},
@@ -589,7 +607,11 @@ _BAZAAR_TOOLS: dict[str, dict] = {
         "output_example": _PRICE_INFO_EXAMPLE,
     },
     "make_affiliate_link": {
-        "description": "Build an affiliate tracking link for a product URL.",
+        "description": (
+            "Build an affiliate tracking link for a product URL: applies "
+            "your affiliate tag so purchases are attributed to you, and "
+            "returns the tagged URL. Does not look up prices."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -1770,6 +1792,18 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
                     "message": FACILITATOR_DOWN_MESSAGE,
                 },
             )
+        # Wrong-method calls to a paid REST path can never be served (the
+        # routes are POST-only), so challenge with 402 here instead of
+        # letting the call draw free-tier credit and die with the router's
+        # 405. A caller WITH an X-Payment header falls through to the
+        # normal flow below, where the router's 405 is the correct answer
+        # for a paid-but-wrong-method call.
+        if (
+            request.method != "POST"
+            and path in REST_TOOL_MAP
+            and not request.headers.get("x-payment")
+        ):
+            return payment_required_response(requirements_list)
         requirements_by_network = {entry["network"]: entry for entry in requirements_list}
         # Single-network callers (and the no-X-Payment challenge below) keep
         # the original single-requirements shape via the collapsing list.

@@ -43,7 +43,13 @@ mcp = FastMCP(
     ),
 )
 def check_price(url: str) -> dict:
-    """Check the current price of a product page.
+    """Check the current price of one specific product page.
+
+    Use when you already have the URL of a single product page and want
+    that page's own listed price. This reads only that page — it does not
+    search other stores or compare offers. To find the lowest price for a
+    product across stores (from a product name, a page URL, or a UPC),
+    use find_best_price instead.
 
     Args:
         url: The http(s) product page URL. Private/loopback hosts are rejected.
@@ -114,6 +120,11 @@ def find_best_price(
 )
 def make_affiliate_link(url: str, tag: str, program: str = "amazon") -> str:
     """Build an affiliate tracking link for a product URL.
+
+    Applies your affiliate tag to the URL so purchases made through the
+    link are attributed to you, and returns the tagged URL as a string.
+    It does not look up prices — use check_price for one page's price or
+    find_best_price to compare prices across stores.
 
     Args:
         url: The http(s) product page URL.
