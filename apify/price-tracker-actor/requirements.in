@@ -1,0 +1,4 @@
+# Runtime dependencies — exact pins. Regenerate requirements.txt with:
+#   pip-compile --generate-hashes requirements.in -o requirements.txt
+apify==4.3.0
+httpx==0.28.1

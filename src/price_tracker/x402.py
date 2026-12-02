@@ -20,6 +20,15 @@ JWT needs a live smoke test with Scott's keys before mainnet enablement.
 
 Stripe subscriber keys (see ``billing.py``) bypass per-call charges when valid.
 
+Internal service bypass (Apify Actor channel, 2026-12-01): IOConnex's own
+Apify Actor calls the REST tool paths with an ``X-IOConnex-Internal-Key``
+header instead of an x402 payment (the Actor charges its users per event
+on Apify's rails). The key value comes from the ``IOCONNEX_INTERNAL_KEY``
+env var, set at deploy time — never in the repo. Fail closed: env unset
+or shorter than 32 chars disables the bypass entirely; a wrong key falls
+through to normal metering. Scoped to REST tool paths only; rate limiting
+still applies; served calls roll up as plan_type ``internal``.
+
 Free tier: when x402 is on, anonymous callers (no subscriber key, no
 X-Payment) draw from a monthly free credit bucket keyed by client IP
 (``FREE_MONTHLY_CREDITS``, default 50 — Scott's call; kill switch
@@ -31,7 +40,7 @@ accepted v1 limitation (see PR body).
 
 Every served call on a metered path is rolled into the ``usage_daily``
 analytics aggregates (see ``billing.record_usage_rollup``): date, tool,
-plan_type (free|subscriber|x402) — no PII, no IPs.
+plan_type (free|subscriber|x402|internal) — no PII, no IPs.
 """
 
 from __future__ import annotations
@@ -39,6 +48,7 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+import hmac
 import ipaddress
 import json
 import logging
@@ -151,6 +161,11 @@ TOOL_DESCRIPTIONS = {
 
 DEFAULT_PRICE_USDC = Decimal("0.008")
 
+# Internal service bypass (Apify Actor channel). See module docstring.
+INTERNAL_KEY_HEADER = "x-ioconnex-internal-key"
+INTERNAL_KEY_ENV = "IOCONNEX_INTERNAL_KEY"
+INTERNAL_KEY_MIN_LENGTH = 32
+
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -163,6 +178,36 @@ def _env_flag(name: str, default: str = "false") -> bool:
 def x402_enabled() -> bool:
     """Raw X402_ENABLED flag (not the effective state)."""
     return _env_flag("X402_ENABLED")
+
+
+def _internal_key_expected() -> str:
+    """The configured internal service key, or "" when unset/too short.
+
+    A set-but-short value is treated as unconfigured (fail closed) so a
+    placeholder like "test" can never arm the bypass.
+    """
+    key = os.environ.get(INTERNAL_KEY_ENV, "").strip()
+    return key if len(key) >= INTERNAL_KEY_MIN_LENGTH else ""
+
+
+def internal_key_configured() -> bool:
+    """True when the internal bypass is armed (env key set and long enough)."""
+    return bool(_internal_key_expected())
+
+
+def _internal_key_authorized(request: Request) -> bool:
+    """Constant-time check of the internal service key header.
+
+    Fail closed: no configured key, no header, or a mismatch all return
+    False and the request continues through normal metering.
+    """
+    expected = _internal_key_expected()
+    if not expected:
+        return False
+    provided = request.headers.get(INTERNAL_KEY_HEADER, "").strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)
 
 
 def x402_pay_to() -> str:
@@ -1707,9 +1752,12 @@ def _safe_record(tool: str, plan_type: str, credits: float) -> None:
 
 
 class X402PaymentMiddleware(BaseHTTPMiddleware):
-    """Metering: subscriber key -> x402 per-call -> monthly free bucket.
+    """Metering: internal key -> subscriber key -> x402 per-call -> monthly free bucket.
 
     Order per request (all at this one hook point, REST + MCP alike):
+      0. valid ``X-IOConnex-Internal-Key`` on a REST tool path -> internal
+         service path (no payment, no free-bucket draw; rate limiting
+         still applies; rolled up as plan_type ``internal``);
       1. valid ``X-Subscriber-Key`` -> subscriber path (monthly credit cap,
          429 ``subscriber_monthly_cap_exceeded`` — untouched by the free tier);
       2. ``X-Payment`` present -> x402 verify/settle flow (exempt from every
@@ -1736,6 +1784,22 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
             # MCP discovery/info GETs stay free; counted as free/0.
             _safe_record("mcp_discovery", "free", 0.0)
             return await call_next(request)
+        # Internal service bypass (Apify Actor channel): a REST tool call
+        # carrying the internal key skips x402 payment AND the free bucket
+        # (the Actor meters its own users per event on Apify's rails).
+        # Rate limiting still applies — SlowAPI wraps this middleware and
+        # the per-route limits run downstream. Every served call rolls
+        # into usage_daily as plan_type="internal" at list-price credits
+        # so channel volume stays visible. REST-only by design: MCP paths
+        # never match REST_TOOL_MAP, and a wrong/absent key falls through
+        # to normal metering below (fail closed).
+        if path in REST_TOOL_MAP and _internal_key_authorized(request):
+            classified = await _classify_request(request)
+            response = await call_next(request)
+            cost = price_to_credits(classified["price"]) if classified["priced"] else 0.0
+            _safe_record(classified["tool"], "internal", cost)
+            log.info("internal service call served: tool=%s path=%s", classified["tool"], path)
+            return response
         if not x402_effective_enabled():
             # Payments off: everything serves; counted as free/0.
             classified = await _classify_request(request)
@@ -1953,6 +2017,14 @@ def warn_if_payments_live() -> None:
         )
     elif billing.stripe_effective_enabled():
         log.warning("Stripe billing LIVE — checkout and webhook endpoints active.")
+    if os.environ.get(INTERNAL_KEY_ENV, "").strip() and not internal_key_configured():
+        log.error(
+            "%s set but shorter than %d chars — internal bypass DISABLED (fail closed).",
+            INTERNAL_KEY_ENV,
+            INTERNAL_KEY_MIN_LENGTH,
+        )
+    elif internal_key_configured():
+        log.warning("Internal service bypass ENABLED for REST tool paths (Apify channel).")
 
 
 # Backwards compatibility for the old stub API (kept for tests/imports).
@@ -1972,6 +2044,7 @@ __all__ = [
     "X402PaymentMiddleware",
     "warn_if_payments_live",
     "x402_effective_enabled",
+    "internal_key_configured",
     "x402_enabled",
     "x402_pay_to",
     "x402_facilitator_url",

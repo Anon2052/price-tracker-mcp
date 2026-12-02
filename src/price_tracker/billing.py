@@ -567,7 +567,7 @@ _USAGE_DAILY_SCHEMA = """CREATE TABLE IF NOT EXISTS usage_daily (
     PRIMARY KEY (date, tool, plan_type)
 )"""
 
-PLAN_TYPES = ("free", "subscriber", "x402")
+PLAN_TYPES = ("free", "subscriber", "x402", "internal")
 
 _MAX_STATS_DAYS = 365
 
@@ -585,9 +585,9 @@ def record_usage_rollup(tool: str, plan_type: str, credits: float) -> None:
     """Roll one served call into the ``usage_daily`` aggregates.
 
     ``credits`` is the credits actually deducted (free/subscriber) or the
-    credits that WOULD have been charged (x402 path, from list price).
-    Zero-credit outcomes are recorded as 0. Only aggregates are stored —
-    no IPs, no keys, no payer info.
+    credits that WOULD have been charged (x402/internal paths, from list
+    price). Zero-credit outcomes are recorded as 0. Only aggregates are
+    stored — no IPs, no keys, no payer info.
     """
     if plan_type not in PLAN_TYPES:
         raise ValueError(f"unknown plan_type {plan_type!r}")
@@ -617,7 +617,7 @@ def get_usage_stats(days: int) -> dict:
          "totals": {"free": {"calls", "credits"},
                     "subscriber": {...}, "x402": {...}}}
 
-    Every tool row carries all three plan keys (missing plans are 0s) so
+    Every tool row carries all plan keys (missing plans are 0s) so
     consumers get a stable shape. No PII: only aggregates.
     """
     days = max(1, min(_MAX_STATS_DAYS, days))

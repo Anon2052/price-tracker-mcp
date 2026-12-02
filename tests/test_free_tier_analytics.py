@@ -479,9 +479,9 @@ def test_stats_endpoint_shape(analytics_client):
     for day in body["days"]:
         assert set(day) == {"date", "tools"}
     today = body["days"][-1]
-    assert set(today["tools"]["check_price"]) == {"free", "subscriber", "x402"}
+    assert set(today["tools"]["check_price"]) == {"free", "subscriber", "x402", "internal"}
     assert today["tools"]["check_price"]["free"] == {"calls": 1, "credits": 0.8}
-    assert set(body["totals"]) == {"free", "subscriber", "x402"}
+    assert set(body["totals"]) == {"free", "subscriber", "x402", "internal"}
     assert body["totals"]["free"] == {"calls": 1, "credits": 0.8}
 
 
