@@ -137,7 +137,11 @@ def test_tier1_names_produce_no_accepts_entry(monkeypatch, tmp_path):
     body = _price_body(xc).json()
 
     assert isinstance(body["accepts"], list)
-    assert {entry["network"] for entry in body["accepts"]} == {"base", "solana"}
+    # v2 accepts entries carry CAIP-2 network ids.
+    assert {entry["network"] for entry in body["accepts"]} == {
+        x402_mod.NETWORK_CAIP2,
+        x402_mod.SOLANA_CAIP2,
+    }
     assert len(body["accepts"]) == 2
     assert isinstance(body["paymentRequirements"], list)
     assert {entry["network"] for entry in body["paymentRequirements"]} == {
@@ -226,7 +230,10 @@ def test_hypothetical_tier1_payto_env_creates_no_leg(monkeypatch, tmp_path):
     monkeypatch.setenv("BILLING_DB_PATH", str(tmp_path / "sub.db"))
     xc = TestClient(create_app())
     body = _price_body(xc).json()
-    assert {entry["network"] for entry in body["accepts"]} == {"base", "solana"}
+    assert {entry["network"] for entry in body["accepts"]} == {
+        x402_mod.NETWORK_CAIP2,
+        x402_mod.SOLANA_CAIP2,
+    }
     manifest = xc.get("/.well-known/x402.json").json()
     assert [entry["network"] for entry in manifest["networks"]] == ["base", "solana"]
     assert set(x402_mod.network_configs()) == {"base", "solana"}
@@ -241,11 +248,12 @@ def test_default_base_only_challenge_unchanged(monkeypatch, tmp_path):
     xc = TestClient(create_app())
     body = _price_body(xc).json()
     assert body["error"] == "payment_required"
-    # Single-network shape: dict, not list — exactly as before.
-    assert isinstance(body["accepts"], dict)
-    assert body["accepts"]["network"] == "base"
-    assert body["accepts"]["asset_contract"] == x402_mod.USDC_BASE_ADDRESS
-    assert body["accepts"]["pay_to"] == BASE_PAY_TO
+    # Single-network challenge: one v2 accepts entry (CAIP-2 Base), and the
+    # v1 paymentRequirements stays the single Base dict.
+    assert isinstance(body["accepts"], list) and len(body["accepts"]) == 1
+    assert body["accepts"][0]["network"] == x402_mod.NETWORK_CAIP2
+    assert body["accepts"][0]["asset"] == x402_mod.USDC_BASE_ADDRESS
+    assert body["accepts"][0]["payTo"] == BASE_PAY_TO
     assert isinstance(body["paymentRequirements"], dict)
     assert body["paymentRequirements"]["network"] == "base"
 

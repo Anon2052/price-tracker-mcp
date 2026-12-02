@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 import time
 
 import pytest
@@ -53,6 +54,7 @@ def _x_payment_header(
     scheme="exact",
     network="base",
     version=1,
+    nonce=None,
 ):
     now = int(time.time())
     payload = {
@@ -67,7 +69,10 @@ def _x_payment_header(
                 "value": value,
                 "validAfter": str(valid_after if valid_after is not None else now - 60),
                 "validBefore": str(valid_before if valid_before is not None else now + 240),
-                "nonce": "0xnonce1",
+                # Fresh nonce per payment, like a real EIP-3009 client: the
+                # (signer, nonce) pair is a replay token, so reusing one
+                # nonce across payments is a duplicate by design.
+                "nonce": nonce or ("0x" + secrets.token_hex(32)),
             },
         },
     }
@@ -124,7 +129,12 @@ def test_402_challenge_shape(priced_app):
     assert r.status_code == 402
     body = r.json()
     assert body["error"] == "payment_required"
-    assert body["accepts"]["scheme"] == "exact"
+    # True x402 v2 PaymentRequired: accepts[] array of v2 entries.
+    assert body["x402Version"] == 2
+    assert body["accepts"][0]["scheme"] == "exact"
+    assert body["accepts"][0]["network"] == "eip155:8453"
+    assert body["accepts"][0]["amount"] == "8000"
+    assert body["resource"]["url"].endswith("/price")
     assert "stub" not in json.dumps(body).lower()
     reqs = body["paymentRequirements"]
     assert reqs["asset"] == USDC
@@ -144,15 +154,17 @@ def test_402_canonical_shape(priced_app):
     assert body["error"] == "payment_required"
     assert "x402 USDC micropayment" in body["message"]
     assert "reason" not in body
-    assert body["accepts"] == {
-        "asset": "USDC",
-        "asset_contract": USDC,
-        "network": "base",
-        "amount_usdc": "0.008",
-        "amount_atomic": "8000",
-        "pay_to": PAY_TO,
-        "scheme": "exact",
-    }
+    assert body["accepts"] == [
+        {
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "amount": "8000",
+            "asset": USDC,
+            "payTo": PAY_TO,
+            "maxTimeoutSeconds": 300,
+            "extra": {"name": "USD Coin", "version": "2"},
+        }
+    ]
     assert body["paymentRequirements"]["maxAmountRequired"] == "8000"
 
     # Rejection: reason present, challenge still attached.
