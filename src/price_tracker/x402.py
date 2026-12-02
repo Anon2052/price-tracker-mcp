@@ -1,9 +1,15 @@
 """x402 (USDC on Base; opt-in Solana leg) metering middleware with real facilitator verification.
 
 Per-call micropayments are verified against an x402 facilitator (EIP-3009
-authorization, ``"exact"`` scheme, USDC on Base mainnet). Flow per paid request:
+authorization, ``"exact"`` scheme, USDC on Base mainnet). Challenges are
+emitted as true x402 v2 (PAYMENT-REQUIRED header, accepts[] array,
+resource object — x402-foundation/x402 SDK shape); payments are accepted
+via PAYMENT-SIGNATURE (v2) or X-Payment (v1 or v2), and — when
+MPP_ENABLED is set — MPP evm charge credentials (Authorization: Payment,
+"authorization" type) settle through the same facilitator. Flow per paid
+request:
 
-    X-Payment header (base64 JSON v1 payload) -> decode -> local sanity checks
+    payment credential (base64 JSON payload) -> decode -> local sanity checks
     -> anti-replay -> POST {facilitator}/verify -> serve -> POST {facilitator}/settle
 
 Payments are OFF by default: the middleware is a no-op unless
@@ -49,6 +55,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import httpx
@@ -68,7 +75,25 @@ USDC_DECIMALS = 6
 SCHEME = "exact"
 NETWORK = "base"
 X402_VERSION = 1
+# x402 v2 (payment batch 2026-12-02): challenges are emitted in the true v2
+# shape of the x402-foundation/x402 SDK (PaymentRequired: x402Version 2,
+# resource object, accepts[] array) and v2 payments are accepted via the
+# PAYMENT-SIGNATURE header. v1 payments keep working unchanged.
+X402_V2_VERSION = 2
+SUPPORTED_X402_VERSIONS = (X402_VERSION, X402_V2_VERSION)
 MAX_TIMEOUT_SECONDS = 300
+# CAIP-2 network ids used by v2 PaymentRequirements.accepted entries.
+NETWORK_CAIP2 = "eip155:8453"
+BASE_CHAIN_ID = 8453
+# MPP (Machine Payments Protocol, evm charge intent) constants. The
+# Permit2 address is the canonical deployment the MPP evm spec requires in
+# methodDetails even though this server only accepts the "authorization"
+# credential type (USDC implements EIP-3009).
+PERMIT2_ADDRESS = "0x000000000022D473030F116dDEE9F6B43aC78BA3"
+MPP_METHOD = "evm"
+MPP_INTENT = "charge"
+MPP_CHALLENGE_TTL_SECONDS = MAX_TIMEOUT_SECONDS
+MPP_CREDENTIAL_TYPES = ("authorization",)
 FACILITATOR_TIMEOUT_SECONDS = 15.0
 
 # Default facilitator: Base Sepolia testnet ONLY. See module docstring.
@@ -91,6 +116,12 @@ SOLANA_NETWORKS = (SOLANA_MAINNET, SOLANA_DEVNET)
 SOLANA_NETWORK = (
     os.environ.get("X402_SOLANA_NETWORK", SOLANA_MAINNET).strip().lower() or SOLANA_MAINNET
 )
+# CAIP-2 forms of the Solana network ids, as carried by v2 payloads'
+# ``accepted.network`` (genesis-hash suffixes). SOLANA_CAIP2 tracks the
+# knobbed network so a devnet deployment issues/accepts devnet terms.
+SOLANA_CAIP2_MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+SOLANA_CAIP2_DEVNET = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+SOLANA_CAIP2 = SOLANA_CAIP2_DEVNET if SOLANA_NETWORK == SOLANA_DEVNET else SOLANA_CAIP2_MAINNET
 # Circle's canonical USDC SPL mint on Solana mainnet (6 decimals).
 USDC_SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 # Circle's USDC SPL mint on Solana devnet (6 decimals).
@@ -237,6 +268,29 @@ def x402_effective_enabled() -> bool:
                 "x402 misconfigured: %s — x402 DISABLED (fail closed).",
                 problem,
             )
+        return False
+    return True
+
+
+def mpp_enabled_flag() -> bool:
+    """The operator's MPP switch: MPP_ENABLED (default off)."""
+    return _env_flag("MPP_ENABLED")
+
+
+def mpp_effective_enabled() -> bool:
+    """True only when MPP-evm acceptance is validly configured.
+
+    MPP settles the same EIP-3009 USDC-on-Base authorization as the x402
+    Base leg, so it requires x402 effective-enabled AND a valid Base leg.
+    Fail closed: flag on but Base leg invalid = MPP off, ERROR logged.
+    """
+    if not mpp_enabled_flag():
+        return False
+    if not x402_effective_enabled():
+        log.error("MPP_ENABLED set but x402 not effective-enabled — MPP DISABLED (fail closed).")
+        return False
+    if NETWORK not in valid_networks():
+        log.error("MPP_ENABLED set but the Base leg is invalid — MPP DISABLED (fail closed).")
         return False
     return True
 
@@ -485,6 +539,18 @@ def build_discovery_manifest() -> dict:
         ),
         "service": "price-tracker-mcp",
         "version": X402_VERSION,
+        # Challenges are emitted as true x402 v2 (PAYMENT-REQUIRED header);
+        # v1 payments via X-Payment remain accepted.
+        "x402_versions": list(SUPPORTED_X402_VERSIONS),
+        "payment_headers": ["PAYMENT-SIGNATURE", "X-Payment"],
+        "mpp": {
+            "enabled": mpp_effective_enabled(),
+            "methods": [MPP_METHOD],
+            "intents": [MPP_INTENT],
+            "credential_types": list(MPP_CREDENTIAL_TYPES),
+            "challenge_header": "WWW-Authenticate: Payment",
+            "credential_header": "Authorization: Payment",
+        },
         "payment": {
             "scheme": SCHEME,
             "network": NETWORK,
@@ -963,7 +1029,7 @@ def build_requirements_list(
 
 
 def decode_x_payment(raw: str) -> dict | None:
-    """Decode the X-Payment header: base64 -> JSON v1 payment payload."""
+    """Decode the X-Payment header: base64 -> JSON payment payload (v1 or v2)."""
     try:
         padded = raw.strip() + "=" * (-len(raw.strip()) % 4)
         payload = json.loads(base64.b64decode(padded, validate=True))
@@ -972,18 +1038,125 @@ def decode_x_payment(raw: str) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
+def decode_payment_signature(raw: str) -> dict | None:
+    """Decode the x402 v2 PAYMENT-SIGNATURE header: base64 -> JSON payload.
+
+    Same contract as decode_x_payment: None on any malformation. The
+    foundation SDK encodes with standard base64 (validate=True); the
+    URL-safe alphabet is tolerated as a fallback.
+    """
+    padded = raw.strip() + "=" * (-len(raw.strip()) % 4)
+    try:
+        payload = json.loads(base64.b64decode(padded, validate=True))
+    except (ValueError, binascii.Error):
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(padded))
+        except (ValueError, binascii.Error):
+            return None
+    return payload if isinstance(payload, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Envelope normalization (x402 v1 + v2).
+#
+# v1 payloads carry ``scheme``/``network`` at the top level; v2 payloads
+# (foundation SDK PaymentPayload) carry them inside ``accepted`` (the
+# PaymentRequirements the client selected). These helpers read either
+# placement so the sanity checks, network selection, and replay keys treat
+# both envelopes uniformly. Internal network names stay "base"/"solana";
+# CAIP-2 ids from v2 payloads map back to them.
+# ---------------------------------------------------------------------------
+
+
+def _payload_accepted(payment: dict) -> dict | None:
+    accepted = payment.get("accepted")
+    return accepted if isinstance(accepted, dict) else None
+
+
+def _payload_scheme(payment: dict) -> str | None:
+    scheme = payment.get("scheme")
+    if isinstance(scheme, str) and scheme:
+        return scheme
+    accepted = _payload_accepted(payment)
+    if accepted is not None:
+        scheme = accepted.get("scheme")
+        if isinstance(scheme, str) and scheme:
+            return scheme
+    return None
+
+
+def _payload_network_raw(payment: dict) -> str | None:
+    network = payment.get("network")
+    if isinstance(network, str) and network:
+        return network
+    accepted = _payload_accepted(payment)
+    if accepted is not None:
+        network = accepted.get("network")
+        if isinstance(network, str) and network:
+            return network
+    return None
+
+
+def _internal_network(raw_network: str | None) -> str | None:
+    """Map a payload network id (plain or CAIP-2) to the internal name."""
+    if raw_network == NETWORK or raw_network == NETWORK_CAIP2:
+        return NETWORK
+    if raw_network == SOLANA_NETWORK or raw_network == SOLANA_CAIP2:
+        return SOLANA_NETWORK
+    return None
+
+
+def _payload_version(payment: dict) -> int | None:
+    version = payment.get("x402Version")
+    return version if isinstance(version, int) else None
+
+
+def _v2_accepted_terms_problem(payment: dict, requirements: dict) -> str | None:
+    """Validate a v2 payload's ``accepted`` terms against our requirements.
+
+    A v2 client asserts the terms it accepted; they must match the terms
+    we issued (scheme, network leg, amount, payTo, asset) or the payment
+    is for different terms than this resource's price. Returns a problem
+    string or None.
+    """
+    accepted = _payload_accepted(payment)
+    if accepted is None:
+        return "missing accepted terms"
+    if accepted.get("scheme") != SCHEME:
+        return f'unsupported scheme (want "{SCHEME}")'
+    if _internal_network(accepted.get("network")) != requirements.get("network"):
+        return f'unsupported network (want "{requirements.get("network")}")'
+    try:
+        amount = int(str(accepted.get("amount", "")))
+    except (TypeError, ValueError):
+        return "malformed accepted amount"
+    if amount != int(str(requirements.get("maxAmountRequired", "0"))):
+        return "accepted amount mismatch"
+    if str(accepted.get("payTo", "")).lower() != str(requirements.get("payTo", "")).lower():
+        return "accepted payTo mismatch"
+    if str(accepted.get("asset", "")).lower() != str(requirements.get("asset", "")).lower():
+        return "accepted asset mismatch"
+    return None
+
+
 def sanity_check_failure(payment: dict, requirements: dict) -> str | None:
     """Local pre-checks before calling the facilitator.
 
     Returns an invalidReason string when the payload fails, else None.
-    Fail closed: any malformed field -> failure.
+    Fail closed: any malformed field -> failure. Accepts x402 v1 and v2
+    envelopes (scheme/network read from the top level or ``accepted``).
     """
     try:
-        if payment.get("x402Version") != X402_VERSION:
-            return f"unsupported x402Version (want {X402_VERSION})"
-        if payment.get("scheme") != SCHEME:
+        version = _payload_version(payment)
+        if version not in SUPPORTED_X402_VERSIONS:
+            return f"unsupported x402Version (want {X402_VERSION} or {X402_V2_VERSION})"
+        if version == X402_V2_VERSION:
+            problem = _v2_accepted_terms_problem(payment, requirements)
+            if problem:
+                return problem
+        if _payload_scheme(payment) != SCHEME:
             return f'unsupported scheme (want "{SCHEME}")'
-        if payment.get("network") != NETWORK:
+        if _internal_network(_payload_network_raw(payment)) != NETWORK:
             return f'unsupported network (want "{NETWORK}")'
         inner = payment.get("payload")
         if not isinstance(inner, dict):
@@ -1028,11 +1201,16 @@ def sanity_check_solana_failure(payment: dict, requirements: dict) -> str | None
     amount validation is the facilitator's job here, same trust anchor as
     on Base; what we check locally is shape only.
     """
-    if payment.get("x402Version") != X402_VERSION:
-        return f"unsupported x402Version (want {X402_VERSION})"
-    if payment.get("scheme") != SCHEME:
+    version = _payload_version(payment)
+    if version not in SUPPORTED_X402_VERSIONS:
+        return f"unsupported x402Version (want {X402_VERSION} or {X402_V2_VERSION})"
+    if version == X402_V2_VERSION:
+        problem = _v2_accepted_terms_problem(payment, requirements)
+        if problem:
+            return problem
+    if _payload_scheme(payment) != SCHEME:
         return f'unsupported scheme (want "{SCHEME}")'
-    if payment.get("network") != requirements.get("network"):
+    if _internal_network(_payload_network_raw(payment)) != requirements.get("network"):
         return f'unsupported network (want "{requirements.get("network")}")'
     inner = payment.get("payload")
     if not isinstance(inner, dict):
@@ -1057,14 +1235,49 @@ def sanity_check_for_network(payment: dict, requirements: dict) -> str | None:
     return sanity_check_failure(payment, requirements)
 
 
-def replay_key_for(payment: dict, requirements: dict) -> str:
-    """Anti-replay claim key: the 0x signature on EVM; on Solana the base64
-    transaction string itself (the spec's recommended mitigation, §3b).
-    The "solana:" prefix keeps the shared claim table collision-free."""
+def replay_keys_for(payment: dict, requirements: dict) -> list[str]:
+    """Anti-replay claim keys for a payment, across ALL envelopes.
+
+    EVM payments claim BOTH the signature AND the (signer, EIP-3009 nonce)
+    pair. The pair key is what makes replay cross-envelope-proof: the same
+    authorization presented via X-Payment (v1), PAYMENT-SIGNATURE (v2), or
+    an MPP credential carries the same signature and the same nonce, so
+    either key collides on the second presentation. The MPP evm spec names
+    (signer, nonce) as its replay token for the authorization credential
+    type; claiming it for every EVM envelope keeps one rule for all three.
+    Solana claims the base64 transaction string itself (spec §3b), with a
+    "solana:" prefix keeping the shared claim table collision-free.
+    """
     inner = payment["payload"]
     if requirements.get("network") == SOLANA_NETWORK:
-        return "solana:" + inner["transaction"]
-    return inner["signature"]
+        return ["solana:" + inner["transaction"]]
+    keys = [inner["signature"]]
+    auth = inner.get("authorization") or {}
+    signer = auth.get("from")
+    nonce = auth.get("nonce")
+    if isinstance(signer, str) and signer and isinstance(nonce, str) and nonce:
+        keys.append(f"evm3009:{signer.lower()}:{nonce.lower()}")
+    return keys
+
+
+def replay_key_for(payment: dict, requirements: dict) -> str:
+    """The primary anti-replay claim key (first of replay_keys_for)."""
+    return replay_keys_for(payment, requirements)[0]
+
+
+def claim_replay_keys(keys: list[str]) -> bool:
+    """Claim every replay key; True when any was already claimed (replay).
+
+    Claims are sequential and each is atomic; a duplicate verdict on any
+    key rejects the payment even if an earlier key in the list was newly
+    claimed by this call (the authorization is spent either way — the
+    facilitator would reject its nonce at settle).
+    """
+    duplicate = False
+    for key in keys:
+        if check_replay(key):
+            duplicate = True
+    return duplicate
 
 
 # --------------------------------------------------------------------------
@@ -1269,15 +1482,99 @@ async def resolve_solana_fee_payer() -> str | None:
     return None
 
 
-async def facilitator_verify(
-    payment_payload: dict, requirements: dict
-) -> tuple[bool, str | None, str | None]:
-    """POST {facilitator}/verify. Returns (is_valid, invalid_reason, payer)."""
-    body = {
+def _network_caip2(network: str) -> str:
+    """CAIP-2 form of an internal network name, for v2 accepts entries."""
+    if network == SOLANA_NETWORK:
+        return SOLANA_CAIP2
+    return NETWORK_CAIP2
+
+
+def v2_accepts_entry(requirements: dict) -> dict:
+    """One x402 v2 PaymentRequirements entry (foundation SDK shape).
+
+    v2 renames the v1 fields: ``amount`` (not maxAmountRequired), CAIP-2
+    ``network``, ``asset`` = contract/mint address, plus maxTimeoutSeconds
+    and the v1 ``extra`` passthrough (name/version on EVM, feePayer on
+    Solana).
+    """
+    return {
+        "scheme": requirements["scheme"],
+        "network": _network_caip2(requirements["network"]),
+        "amount": requirements["maxAmountRequired"],
+        "asset": requirements["asset"],
+        "payTo": requirements["payTo"],
+        "maxTimeoutSeconds": requirements.get("maxTimeoutSeconds", MAX_TIMEOUT_SECONDS),
+        "extra": requirements.get("extra") or {},
+    }
+
+
+def _https_url(url: str) -> str:
+    """Canonicalize a resource URL to https (v2 resource identity)."""
+    if url.startswith("http://"):
+        return "https://" + url[len("http://") :]
+    return url
+
+
+def _resource_info(requirements: dict) -> dict:
+    """The v2 ResourceInfo object for these requirements."""
+    return {
+        "url": _https_url(str(requirements.get("resource") or "")),
+        "description": requirements.get("description") or "",
+        "mimeType": "application/json",
+    }
+
+
+def _enrich_v2_payload(payment_payload: dict, requirements: dict) -> dict:
+    """Return a v2 payload with resource/accepted/extensions.bazaar filled.
+
+    The CDP Bazaar cataloger reads discovery metadata from the v2 payload's
+    ``extensions.bazaar`` + ``resource`` at settlement; clients that omit
+    them (or omit ``accepted``) still settle, but their settlements would
+    not refresh the catalog. Fill ONLY what the client omitted — client
+    values are never overwritten.
+    """
+    enriched = dict(payment_payload)
+    if not isinstance(enriched.get("resource"), dict):
+        enriched["resource"] = _resource_info(requirements)
+    if not isinstance(enriched.get("accepted"), dict):
+        enriched["accepted"] = v2_accepts_entry(requirements)
+    extensions = enriched.get("extensions")
+    extensions = dict(extensions) if isinstance(extensions, dict) else {}
+    if "bazaar" not in extensions:
+        extension = _bazaar_extension_for_requirements(requirements)
+        if extension is not None:
+            extensions["bazaar"] = extension
+    if extensions:
+        enriched["extensions"] = extensions
+    return enriched
+
+
+def _facilitator_body(payment_payload: dict, requirements: dict) -> dict:
+    """Shape the facilitator /verify + /settle request body by envelope.
+
+    v1 payloads forward unchanged (v1 requirements, v1 envelope). v2
+    payloads forward as true v2: x402Version 2, v2-shaped requirements,
+    and the payload enriched with resource/accepted/extensions.bazaar so
+    the settlement carries the metadata the Bazaar cataloger reads.
+    """
+    if _payload_version(payment_payload) == X402_V2_VERSION:
+        return {
+            "x402Version": X402_V2_VERSION,
+            "paymentPayload": _enrich_v2_payload(payment_payload, requirements),
+            "paymentRequirements": v2_accepts_entry(requirements),
+        }
+    return {
         "x402Version": X402_VERSION,
         "paymentPayload": payment_payload,
         "paymentRequirements": requirements,
     }
+
+
+async def facilitator_verify(
+    payment_payload: dict, requirements: dict
+) -> tuple[bool, str | None, str | None]:
+    """POST {facilitator}/verify. Returns (is_valid, invalid_reason, payer)."""
+    body = _facilitator_body(payment_payload, requirements)
     base = _facilitator_base(requirements)
     try:
         async with httpx.AsyncClient(timeout=FACILITATOR_TIMEOUT_SECONDS) as client:
@@ -1303,11 +1600,7 @@ async def facilitator_verify(
 
 async def facilitator_settle(payment_payload: dict, requirements: dict) -> dict:
     """POST {facilitator}/settle. Returns the raw response dict (normalized)."""
-    body = {
-        "x402Version": X402_VERSION,
-        "paymentPayload": payment_payload,
-        "paymentRequirements": requirements,
-    }
+    body = _facilitator_body(payment_payload, requirements)
     base = _facilitator_base(requirements)
     try:
         async with httpx.AsyncClient(timeout=FACILITATOR_TIMEOUT_SECONDS) as client:
@@ -1338,6 +1631,418 @@ async def facilitator_settle(payment_payload: dict, requirements: dict) -> dict:
     }
 
 
+def payment_response_header(settle_result: dict, requirements: dict) -> str:
+    """The x402 v2 PAYMENT-RESPONSE header value for a settled payment.
+
+    Standard base64 of the foundation SDK SettleResponse shape
+    {success, transaction, network (CAIP-2), payer?}.
+    """
+    body: dict = {
+        "success": True,
+        "transaction": settle_result.get("transaction") or "",
+        "network": _network_caip2(requirements["network"]),
+    }
+    payer = settle_result.get("payer")
+    if isinstance(payer, str) and payer:
+        body["payer"] = payer
+    return base64.b64encode(json.dumps(body).encode()).decode()
+
+
+# ---------------------------------------------------------------------------
+# MPP (Machine Payments Protocol) — evm charge intent, authorization type.
+#
+# Specs: draft-httpauth-payment-01 (core) + draft-evm-charge-00 (evm
+# method). The challenge rides in a ``WWW-Authenticate: Payment`` header
+# alongside the canonical x402 402 body; the credential returns in
+# ``Authorization: Payment <base64url JSON>``. Only the "authorization"
+# credential type is accepted: it carries the same EIP-3009 USDC-on-Base
+# authorization the x402 path settles, so verification and settlement reuse
+# the CDP facilitator (the same trust anchor as x402) — signature
+# recovery, balance, submission, and Transfer-log checks are the
+# facilitator's, exactly as on the x402 path. "permit2"/"transaction"/
+# "hash" credentials would need settlement infrastructure this server
+# deliberately does not run, so they are not advertised or accepted.
+#
+# Challenge binding is stateful (the core spec allows implementation-
+# defined mechanisms, including server-side storage): every issued
+# challenge is stored with its full parameter set, and a credential must
+# echo it exactly. No HMAC secret is needed, so MPP adds no new secret
+# env. Challenges live MPP_CHALLENGE_TTL_SECONDS (300s, matching the
+# replay-claim TTL) and are consumed on first successful verification.
+# ---------------------------------------------------------------------------
+
+_KECCAK_RC = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+# Rotation offsets r[x][y], lane index x + 5*y.
+_KECCAK_RHO = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_MASK64 = (1 << 64) - 1
+
+
+def _keccak_f1600(state: list[int]) -> None:
+    """One Keccak-f[1600] permutation (24 rounds), in place."""
+
+    def rot(value: int, shift: int) -> int:
+        if shift == 0:
+            return value
+        return ((value << shift) | (value >> (64 - shift))) & _MASK64
+
+    for rc in _KECCAK_RC:
+        # Theta
+        c = [
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            for x in range(5)
+        ]
+        d = [c[(x - 1) % 5] ^ rot(c[(x + 1) % 5], 1) for x in range(5)]
+        for x in range(5):
+            for y in range(5):
+                state[x + 5 * y] ^= d[x]
+        # Rho + Pi
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = rot(state[x + 5 * y], _KECCAK_RHO[x][y])
+        # Chi
+        for x in range(5):
+            for y in range(5):
+                state[x + 5 * y] = b[x + 5 * y] ^ (
+                    (~b[((x + 1) % 5) + 5 * y] & _MASK64) & b[((x + 2) % 5) + 5 * y]
+                )
+        # Iota
+        state[0] ^= rc
+
+
+def _keccak256(data: bytes) -> bytes:
+    """Keccak-256 (original Keccak padding, NOT FIPS SHA3-256).
+
+    Hand-rolled because no Keccak implementation is available in the
+    pinned dependency set (hashlib.sha3_256 is FIPS SHA-3, a different
+    padding and different digests) and the MPP evm spec binds the EIP-3009
+    nonce to keccak256(challenge.id || challenge.realm). The MPP spec
+    requires this check, so it cannot be skipped; ~40 lines with test
+    vectors beats a new dependency for one hash.
+    """
+    rate = 136  # 1088-bit rate for Keccak-256
+    state = [0] * 25
+    # Multi-rate padding pad10*1 with the Keccak 0x01 domain suffix.
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != 0:
+        padded.append(0x00)
+    padded[-1] |= 0x80
+    for offset in range(0, len(padded), rate):
+        block = padded[offset : offset + rate]
+        for lane in range(rate // 8):
+            state[lane] ^= int.from_bytes(block[lane * 8 : lane * 8 + 8], "little")
+        _keccak_f1600(state)
+    digest = bytearray()
+    while len(digest) < 32:
+        for lane in range(rate // 8):
+            digest += state[lane].to_bytes(8, "little")
+            if len(digest) >= 32:
+                break
+        if len(digest) < 32:
+            _keccak_f1600(state)
+    return bytes(digest[:32])
+
+
+def _jcs_dumps(obj: dict) -> str:
+    """JSON Canonicalization Scheme (RFC 8785) for our request objects.
+
+    Our MPP request values are strings, small integers, and nested
+    dicts/lists with ASCII keys, for which sorted-keys compact JSON is
+    byte-identical to full JCS (key order by UTF-16 code units equals
+    ASCII order; no floats, no non-ASCII). Keep values in that class.
+    """
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _rfc3339(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_rfc3339(value: str) -> float | None:
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    return parsed.timestamp()
+
+
+def _auth_param(value: str) -> str:
+    """Quote an HTTP auth-param value (quoted-string, RFC 9110)."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# In-memory fallback for MPP challenge bindings when the billing DB is
+# unreachable (mirrors the replay-cache fallback: availability first,
+# still correct within this process).
+_mpp_challenges_memory: dict[str, dict] = {}
+_mpp_challenges_lock = threading.Lock()
+
+
+def _store_mpp_challenge(record: dict) -> None:
+    try:
+        billing.store_mpp_challenge(record)
+        return
+    except Exception:  # noqa: BLE001 — DB failure must not break payments
+        log.warning("MPP challenge-store DB unavailable; using in-memory fallback")
+    now = time.time()
+    with _mpp_challenges_lock:
+        for cid, existing in list(_mpp_challenges_memory.items()):
+            if existing["expires_at"] <= now:
+                del _mpp_challenges_memory[cid]
+        _mpp_challenges_memory[record["id"]] = record
+
+
+def _get_mpp_challenge(challenge_id: str) -> dict | None:
+    try:
+        return billing.get_mpp_challenge(challenge_id)
+    except Exception:  # noqa: BLE001 — DB failure must not break payments
+        log.warning("MPP challenge-store DB unavailable; using in-memory fallback")
+    with _mpp_challenges_lock:
+        return _mpp_challenges_memory.get(challenge_id)
+
+
+def _consume_mpp_challenge(challenge_id: str) -> None:
+    try:
+        billing.consume_mpp_challenge(challenge_id)
+        return
+    except Exception:  # noqa: BLE001 — DB failure must not break payments
+        log.warning("MPP challenge-store DB unavailable; using in-memory fallback")
+    with _mpp_challenges_lock:
+        _mpp_challenges_memory.pop(challenge_id, None)
+
+
+def mpp_request_object(requirements: dict) -> dict:
+    """The MPP evm charge ``request`` object for these requirements."""
+    return {
+        "amount": requirements["maxAmountRequired"],
+        "currency": requirements["asset"],
+        "recipient": requirements["payTo"],
+        "description": requirements.get("description") or "",
+        "methodDetails": {
+            "chainId": BASE_CHAIN_ID,
+            "permit2Address": PERMIT2_ADDRESS,
+            "credentialTypes": list(MPP_CREDENTIAL_TYPES),
+            "decimals": USDC_DECIMALS,
+        },
+    }
+
+
+def mpp_challenge_header(requirements: dict, now: float | None = None) -> str:
+    """Build (and store the binding for) a WWW-Authenticate: Payment value."""
+    now = now if now is not None else time.time()
+    resource = _resource_info(requirements)
+    realm = urllib.parse.urlparse(resource["url"]).hostname or resource["url"]
+    request_b64 = _b64url_nopad(_jcs_dumps(mpp_request_object(requirements)).encode())
+    expires_at = now + MPP_CHALLENGE_TTL_SECONDS
+    expires = _rfc3339(expires_at)
+    challenge_id = secrets.token_urlsafe(32)
+    _store_mpp_challenge(
+        {
+            "id": challenge_id,
+            "realm": realm,
+            "method": MPP_METHOD,
+            "intent": MPP_INTENT,
+            "request_b64": request_b64,
+            "expires": expires,
+            "expires_at": expires_at,
+            "resource": resource["url"],
+            "amount": requirements["maxAmountRequired"],
+            "recipient": requirements["payTo"],
+            "currency": requirements["asset"],
+            "chain_id": BASE_CHAIN_ID,
+        }
+    )
+    description = requirements.get("description") or ""
+    return (
+        f"Payment id={_auth_param(challenge_id)}, realm={_auth_param(realm)}, "
+        f"method={_auth_param(MPP_METHOD)}, intent={_auth_param(MPP_INTENT)}, "
+        f"expires={_auth_param(expires)}, description={_auth_param(description)}, "
+        f"request={_auth_param(request_b64)}"
+    )
+
+
+def _is_payment_authorization(raw: str) -> bool:
+    """True when an Authorization header carries the MPP Payment scheme."""
+    parts = raw.strip().split(None, 1)
+    return len(parts) == 2 and parts[0].lower() == "payment"
+
+
+def decode_mpp_credential(raw: str) -> dict:
+    """Decode an ``Authorization: Payment ...`` credential.
+
+    Raises ValueError on any malformation. Returns the credential dict
+    with ``challenge`` and ``payload`` objects (shape-checked here; the
+    binding/terms checks live in verify_mpp_credential).
+    """
+    parts = raw.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "payment":
+        raise ValueError("Authorization is not a Payment credential")
+    token = parts[1].strip()
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        data = base64.urlsafe_b64decode(padded)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"MPP credential is not valid base64url: {exc}") from exc
+    try:
+        credential = json.loads(data)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"MPP credential is not valid JSON: {exc}") from exc
+    if not isinstance(credential, dict):
+        raise ValueError("MPP credential must be a JSON object")
+    if not isinstance(credential.get("challenge"), dict):
+        raise ValueError("MPP credential missing challenge")
+    if not isinstance(credential.get("payload"), dict):
+        raise ValueError("MPP credential missing payload")
+    return credential
+
+
+def verify_mpp_credential(
+    credential: dict, requirements: dict, now: float | None = None
+) -> tuple[dict | None, str | None]:
+    """Verify an MPP credential against its stored challenge + our terms.
+
+    Returns (payload, None) on success — payload is the x402 v2-shaped
+    payment payload the facilitator path consumes — or (None, reason).
+    Implements the MPP evm spec's server-side MUSTs that are local:
+    challenge binding + echo match, expiry, terms match (recipient,
+    exact amount, currency, chainId), authorization nonce bound to
+    keccak256(challenge.id || challenge.realm), validity window. The
+    remaining MUSTs (signature recovery, balance, submission, receipt,
+    Transfer log) are delegated to the facilitator, the same trust
+    anchor as the x402 path. The challenge is NOT consumed here; the
+    caller consumes it when the replay claim lands.
+    """
+    now = now if now is not None else time.time()
+    challenge = credential["challenge"]
+    challenge_id = challenge.get("id")
+    if not isinstance(challenge_id, str) or not challenge_id:
+        return None, "MPP challenge id missing"
+    record = _get_mpp_challenge(challenge_id)
+    if record is None:
+        return None, "unknown MPP challenge"
+    # Binding: the echoed challenge must match what we issued, exactly.
+    if (
+        challenge.get("realm") != record["realm"]
+        or challenge.get("method") != record["method"]
+        or challenge.get("intent") != record["intent"]
+        or challenge.get("request") != record["request_b64"]
+        or challenge.get("expires") != record["expires"]
+    ):
+        return None, "MPP challenge echo mismatch"
+    if now >= float(record["expires_at"]):
+        return None, "MPP challenge expired"
+    # Terms: the stored challenge must still describe THIS request's price
+    # (a challenge minted for a cheaper resource must not pay for this one).
+    if (
+        str(record["amount"]) != str(requirements["maxAmountRequired"])
+        or str(record["recipient"]).lower() != requirements["payTo"].lower()
+        or str(record["currency"]).lower() != requirements["asset"].lower()
+        or int(record["chain_id"]) != BASE_CHAIN_ID
+    ):
+        return None, "MPP challenge terms mismatch"
+    payload = credential["payload"]
+    if payload.get("type") != "authorization":
+        return None, "unsupported MPP credential type"
+    if str(payload.get("to", "")).lower() != str(record["recipient"]).lower():
+        return None, "authorization recipient mismatch"
+    try:
+        value = int(str(payload.get("value", "")))
+        valid_after = int(str(payload.get("validAfter", "")))
+        valid_before = int(str(payload.get("validBefore", "")))
+    except (TypeError, ValueError):
+        return None, "invalid authorization fields"
+    # MPP charge is exact-amount: value MUST equal the requested amount.
+    if value != int(str(record["amount"])):
+        return None, "authorization value mismatch"
+    if not (valid_after <= now < valid_before):
+        return None, "authorization outside validity window"
+    # The authorization must die with the challenge. This also bounds the
+    # replay-claim coverage: expires <= issued+300 <= claim_time+300, so
+    # the 300s claim TTL always outlives the authorization (M-1), even
+    # though MPP clients set validAfter to "0".
+    if valid_before > float(record["expires_at"]):
+        return None, "authorization validity exceeds challenge expiry"
+    nonce = payload.get("nonce")
+    expected_nonce = "0x" + _keccak256((challenge_id + record["realm"]).encode()).hex()
+    if not isinstance(nonce, str) or nonce.lower() != expected_nonce:
+        return None, "MPP nonce mismatch"
+    signature = payload.get("signature")
+    if not isinstance(signature, str) or not signature.startswith("0x") or len(signature) != 132:
+        return None, "missing signature"
+    try:
+        bytes.fromhex(signature[2:])
+    except ValueError:
+        return None, "missing signature"
+    signer = payload.get("from")
+    if not isinstance(signer, str) or not signer:
+        return None, "missing authorization signer"
+    internal: dict = {
+        "x402Version": X402_V2_VERSION,
+        "resource": _resource_info(requirements),
+        "accepted": v2_accepts_entry(requirements),
+        "payload": {
+            "signature": signature,
+            "authorization": {
+                "from": signer,
+                "to": payload["to"],
+                "value": str(value),
+                "validAfter": str(valid_after),
+                "validBefore": str(valid_before),
+                "nonce": nonce,
+            },
+        },
+    }
+    extension = _bazaar_extension_for_requirements(requirements)
+    if extension is not None:
+        internal["extensions"] = {"bazaar": extension}
+    return internal, None
+
+
+def mpp_receipt_header(challenge_id: str, tx_hash: str, now: float | None = None) -> str:
+    """The MPP Payment-Receipt header value for a settled MPP payment."""
+    receipt = {
+        "method": MPP_METHOD,
+        "challengeId": challenge_id,
+        "reference": tx_hash,
+        "status": "success",
+        "timestamp": _rfc3339(now if now is not None else time.time()),
+        "chainId": BASE_CHAIN_ID,
+    }
+    return _b64url_nopad(json.dumps(receipt).encode())
+
+
 # --------------------------------------------------------------------------
 # 402 responses
 
@@ -1346,46 +2051,37 @@ async def facilitator_settle(payment_payload: dict, requirements: dict) -> dict:
 # Canonical 402 challenge body.
 # ---------------------------------------------------------------------------
 # This exact shape is shared by all IOConnex MCP servers (search-mcp,
-# doc-convert-mcp, price-tracker-mcp): the same ``error`` codes, the same
-# ``accepts`` fields, and ``reason`` on every payment rejection. ``accepts``
-# is derived from the x402 ``paymentRequirements`` so the two can never drift
-# apart. Only OUR extension fields are normalized here — the
-# ``paymentRequirements`` object itself stays x402-protocol-compliant.
+# doc-convert-mcp, price-tracker-mcp): a true x402 v2 PaymentRequired
+# (x402Version 2, resource object, accepts[] array of v2 entries) with the
+# v1 ``paymentRequirements`` retained alongside for v1 clients, the same
+# ``error`` codes, and ``reason`` on every payment rejection. The v2
+# ``accepts`` entries are derived from the v1 ``paymentRequirements`` so
+# the two can never drift apart.
 
 CHALLENGE_MESSAGE = (
     "This endpoint requires an x402 USDC micropayment on Base. "
-    "Send an X-Payment header with a base64-encoded signed EIP-3009 "
-    "authorization (x402 v1 'exact' scheme)."
+    "Send a PAYMENT-SIGNATURE header (x402 v2) or an X-Payment header "
+    "(x402 v1) with a base64-encoded signed EIP-3009 authorization "
+    "('exact' scheme)."
 )
 
 CHALLENGE_MESSAGE_SOLANA = (
     "This endpoint requires an x402 USDC micropayment on Solana. "
-    "Send an X-Payment header with a base64-encoded x402 v1 'exact' "
-    "scheme payment: a partially-signed transaction with ComputeBudget "
-    "SetComputeUnitLimit + SetComputeUnitPrice instructions followed by "
-    "a TransferChecked instruction (3-6 instructions total)."
+    "Send a PAYMENT-SIGNATURE header (x402 v2) or an X-Payment header "
+    "(x402 v1) with a base64-encoded 'exact' scheme payment: a "
+    "partially-signed transaction with ComputeBudget SetComputeUnitLimit "
+    "+ SetComputeUnitPrice instructions followed by a TransferChecked "
+    "instruction (3-6 instructions total)."
 )
 
 CHALLENGE_MESSAGE_MULTI = (
     "This endpoint requires an x402 USDC micropayment (Base or Solana). "
-    "Send an X-Payment header with a base64-encoded x402 v1 'exact' "
-    "scheme payment for one of the accepted networks."
+    "Send a PAYMENT-SIGNATURE header (x402 v2) or an X-Payment header "
+    "(x402 v1) with a base64-encoded 'exact' scheme payment for one of "
+    "the accepted networks."
 )
 
 FACILITATOR_DOWN_MESSAGE = "Payment verification is temporarily unavailable; try again."
-
-
-def _accepts_entry(requirements: dict) -> dict:
-    amount_atomic = int(requirements["maxAmountRequired"])
-    return {
-        "asset": "USDC",
-        "asset_contract": requirements["asset"],
-        "network": requirements["network"],
-        "amount_usdc": str(Decimal(amount_atomic) / 10**USDC_DECIMALS),
-        "amount_atomic": str(amount_atomic),
-        "pay_to": requirements["payTo"],
-        "scheme": requirements["scheme"],
-    }
 
 
 def challenge_content(
@@ -1396,51 +2092,45 @@ def challenge_content(
 ) -> dict:
     """Build the canonical 402 body for an x402 payment rejection.
 
-    ``error`` is one of ``payment_required`` / ``payment_invalid`` /
-    ``duplicate_payment`` (or a repo-specific 402 code like
-    ``free_tier_exhausted``). ``reason`` carries the human/machine-readable
-    detail when known; ``message`` overrides the default challenge text when
-    the caller has something more specific to say.
+    The body is a true x402 v2 PaymentRequired (x402-foundation/x402 SDK
+    shape): ``x402Version`` 2, a ``resource`` object, and ``accepts`` as
+    an ARRAY of v2 PaymentRequirements entries. The v1
+    ``paymentRequirements`` block is retained alongside so v1 clients keep
+    working unchanged. ``error`` is one of ``payment_required`` /
+    ``payment_invalid`` / ``duplicate_payment`` (or a repo-specific 402
+    code like ``free_tier_exhausted``); ``reason`` carries the detail when
+    known; ``message`` overrides the default challenge text.
 
-    ``requirements`` is a single requirements dict (the original shape,
-    unchanged) or a list of per-network dicts. A one-entry list collapses
-    to the single shape; with more than one network, ``accepts`` becomes
-    an ARRAY of per-network options and ``paymentRequirements`` the
-    matching array (plan §4b.3).
+    ``requirements`` is a single requirements dict or a list of
+    per-network dicts; ``accepts`` carries one v2 entry per network.
     """
     if isinstance(requirements, list):
-        if len(requirements) == 1:
-            requirements = requirements[0]
-        else:
-            content_multi: dict = {
-                "error": error,
-                "message": message or CHALLENGE_MESSAGE_MULTI,
-                "accepts": [_accepts_entry(entry) for entry in requirements],
-                # Real x402 clients need this to build a valid payment.
-                "paymentRequirements": requirements,
-            }
-            # Bazaar discovery metadata (additive; one block describes the
-            # resource — identical across network legs).
-            extension_multi = _bazaar_extension_for_requirements(requirements[0])
-            if extension_multi is not None:
-                content_multi["extensions"] = {"bazaar": extension_multi}
-            if reason:
-                content_multi["reason"] = reason
-            return content_multi
+        entries = requirements
+        multi = len(entries) > 1
+    else:
+        entries = [requirements]
+        multi = False
     content: dict = {
         "error": error,
         "message": message
         or (
-            CHALLENGE_MESSAGE_SOLANA
-            if requirements.get("network") == SOLANA_NETWORK
-            else CHALLENGE_MESSAGE
+            CHALLENGE_MESSAGE_MULTI
+            if multi
+            else (
+                CHALLENGE_MESSAGE_SOLANA
+                if entries[0].get("network") == SOLANA_NETWORK
+                else CHALLENGE_MESSAGE
+            )
         ),
-        "accepts": _accepts_entry(requirements),
-        # Real x402 clients need this to build a valid payment.
-        "paymentRequirements": requirements,
+        "x402Version": X402_V2_VERSION,
+        "resource": _resource_info(entries[0]),
+        "accepts": [v2_accepts_entry(entry) for entry in entries],
+        # v1 clients need this to build a valid payment.
+        "paymentRequirements": entries if multi else entries[0],
     }
-    # Bazaar discovery metadata (additive; see the bazaar block above).
-    extension = _bazaar_extension_for_requirements(requirements)
+    # Bazaar discovery metadata (additive; one block describes the
+    # resource — identical across network legs).
+    extension = _bazaar_extension_for_requirements(entries[0])
     if extension is not None:
         content["extensions"] = {"bazaar": extension}
     if reason:
@@ -1448,19 +2138,68 @@ def challenge_content(
     return content
 
 
+def challenge_headers(content: dict, requirements: dict | list[dict]) -> dict[str, str]:
+    """Headers for a 402 challenge response.
+
+    PAYMENT-REQUIRED carries the base64-encoded v2 PaymentRequired (the
+    foundation SDK's encodePaymentRequiredHeader: standard base64) — the
+    header strict v2 checkers decode. WWW-Authenticate: x402 names the
+    scheme for generic HTTP clients. The MPP Payment challenge is
+    appended separately by _challenge_response (a second
+    WWW-Authenticate value) when MPP is effective-enabled.
+    """
+    required = {
+        "x402Version": X402_V2_VERSION,
+        "resource": content["resource"],
+        "accepts": content["accepts"],
+    }
+    if "extensions" in content:
+        required["extensions"] = content["extensions"]
+    if content.get("reason"):
+        required["error"] = content["reason"]
+    return {
+        "PAYMENT-REQUIRED": base64.b64encode(json.dumps(required).encode()).decode(),
+        "WWW-Authenticate": "x402",
+    }
+
+
+def _base_requirements(requirements: dict | list[dict]) -> dict | None:
+    """The Base-leg requirements from a dict-or-list, for the MPP challenge."""
+    entries = requirements if isinstance(requirements, list) else [requirements]
+    for entry in entries:
+        if entry.get("network") == NETWORK:
+            return entry
+    return None
+
+
+def _challenge_response(content: dict, requirements: dict | list[dict]) -> JSONResponse:
+    """A 402 JSONResponse with v2 headers (+ MPP challenge when enabled)."""
+    response = JSONResponse(
+        status_code=402,
+        content=content,
+        headers=challenge_headers(content, requirements),
+    )
+    if mpp_effective_enabled():
+        base = _base_requirements(requirements)
+        if base is not None:
+            # Second WWW-Authenticate value: the MPP Payment challenge,
+            # alongside (never replacing) the x402 challenge.
+            response.headers.append("www-authenticate", mpp_challenge_header(base))
+    return response
+
+
 def payment_required_response(
     requirements: dict | list[dict], reason: str | None = None
 ) -> JSONResponse:
-    return JSONResponse(
-        status_code=402,
-        content=challenge_content("payment_required", requirements, reason),
+    return _challenge_response(
+        challenge_content("payment_required", requirements, reason), requirements
     )
 
 
 def payment_invalid_response(
     requirements: dict | list[dict], code: str, reason: str
 ) -> JSONResponse:
-    return JSONResponse(status_code=402, content=challenge_content(code, requirements, reason))
+    return _challenge_response(challenge_content(code, requirements, reason), requirements)
 
 
 def free_tier_exhausted_response(usage: dict, requirements: dict | list[dict]) -> JSONResponse:
@@ -1480,15 +2219,6 @@ def free_tier_exhausted_response(usage: dict, requirements: dict | list[dict]) -
             "Pay per call with x402 or subscribe for $9/mo ($10 of calls included)."
         ),
     )
-    content = challenge_content(
-        "free_tier_exhausted",
-        requirements,
-        message=(
-            f"Free tier exhausted: {usage['credits_used']} of {usage['free_limit']} "
-            f"free credits used this month (resets {usage['reset_at']}). "
-            "Pay per call with x402 or subscribe for $9/mo ($10 of calls included)."
-        ),
-    )
     content.update(
         {
             "credits_used": usage["credits_used"],
@@ -1496,7 +2226,7 @@ def free_tier_exhausted_response(usage: dict, requirements: dict | list[dict]) -
             "resets_at": usage["reset_at"],
         }
     )
-    return JSONResponse(status_code=402, content=content)
+    return _challenge_response(content, requirements)
 
 
 def subscriber_limit_response(usage: dict) -> JSONResponse:
@@ -1515,7 +2245,8 @@ def subscriber_limit_response(usage: dict) -> JSONResponse:
                 f"{usage['credit_limit']} credits used. Your allowance resets "
                 f"on {usage['reset_at']}. You can keep using this endpoint "
                 "right now by paying per call with x402 — resend the request "
-                "without X-Subscriber-Key and include a signed X-Payment header."
+                "without X-Subscriber-Key and include a signed PAYMENT-SIGNATURE "
+                "(v2) or X-Payment (v1) header."
             ),
             "credits_used": usage["credits_used"],
             "credit_limit": usage["credit_limit"],
@@ -1830,58 +2561,105 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
                     "message": FACILITATOR_DOWN_MESSAGE,
                 },
             )
+        # Credential resolution: X-Payment (v1/v2) -> PAYMENT-SIGNATURE
+        # (v2) -> Authorization: Payment (MPP, only when effective-enabled;
+        # a Payment credential while MPP is off counts as NO credential,
+        # fail-closed). A non-Payment Authorization (e.g. Bearer) is not a
+        # payment credential and is ignored.
+        raw_x_payment = request.headers.get("x-payment")
+        raw_payment_signature = request.headers.get("payment-signature")
+        raw_authorization = request.headers.get("authorization", "")
+        mpp_on = mpp_effective_enabled()
+        raw_mpp = (
+            raw_authorization if (mpp_on and _is_payment_authorization(raw_authorization)) else None
+        )
+        has_credential = bool(raw_x_payment or raw_payment_signature or raw_mpp)
+
         # Wrong-method calls to a paid REST path can never be served (the
         # routes are POST-only), so challenge with 402 here instead of
         # letting the call draw free-tier credit and die with the router's
-        # 405. A caller WITH an X-Payment header falls through to the
+        # 405. A caller WITH a payment credential falls through to the
         # normal flow below, where the router's 405 is the correct answer
         # for a paid-but-wrong-method call.
-        if (
-            request.method != "POST"
-            and path in REST_TOOL_MAP
-            and not request.headers.get("x-payment")
-        ):
+        if request.method != "POST" and path in REST_TOOL_MAP and not has_credential:
             return payment_required_response(requirements_list)
         requirements_by_network = {entry["network"]: entry for entry in requirements_list}
-        # Single-network callers (and the no-X-Payment challenge below) keep
+        # Single-network callers (and the no-payment challenge below) keep
         # the original single-requirements shape via the collapsing list.
         requirements = requirements_list[0]
 
-        raw = request.headers.get("x-payment")
-        if raw:
-            payment = decode_x_payment(raw)
-            if payment is None:
-                return payment_required_response(
-                    requirements_list, reason="X-Payment header is not valid base64-encoded JSON"
-                )
-            # Select the requirements for the network the client actually
-            # paid on (plan §4b.4); an unknown network is rejected outright.
-            network = payment.get("network")
-            leg = requirements_by_network.get(network) if isinstance(network, str) else None
-            if leg is None and network is None:
-                # No network asserted: fall back to the Base requirements
-                # so the EVM sanity checks report the mismatch, as before.
+        if has_credential:
+            mpp_challenge_id: str | None = None
+            if raw_mpp:
+                try:
+                    credential = decode_mpp_credential(raw_mpp)
+                except ValueError as exc:
+                    return payment_required_response(requirements_list, reason=str(exc))
                 leg = requirements_by_network.get(NETWORK)
-            if leg is None and len(requirements_list) == 1:
-                # Single-network configs keep their exact pre-port behavior:
-                # the one servable leg's sanity checks report the mismatch
-                # (e.g. 'unsupported network (want "base")'), as before.
-                leg = requirements_list[0]
-            if leg is None:
-                return payment_invalid_response(
-                    requirements_list, "payment_invalid", "unsupported network"
-                )
-            requirements = leg
-            failure = sanity_check_for_network(payment, requirements)
-            if failure is not None:
-                return payment_invalid_response(requirements, "payment_invalid", failure)
-            replay_key = replay_key_for(payment, requirements)
-            if check_replay(replay_key):
+                if leg is None:
+                    return payment_invalid_response(
+                        requirements_list, "payment_invalid", "unsupported network"
+                    )
+                payment, mpp_reason = verify_mpp_credential(credential, leg)
+                if mpp_reason or payment is None:
+                    return payment_invalid_response(requirements, "payment_invalid", mpp_reason)
+                requirements = leg
+                mpp_challenge_id = credential["challenge"]["id"]
+            else:
+                if raw_x_payment:
+                    payment = decode_x_payment(raw_x_payment)
+                    if payment is None:
+                        return payment_required_response(
+                            requirements_list,
+                            reason="X-Payment header is not valid base64-encoded JSON",
+                        )
+                else:
+                    payment = decode_payment_signature(raw_payment_signature or "")
+                    if payment is None:
+                        return payment_required_response(
+                            requirements_list,
+                            reason="PAYMENT-SIGNATURE header is not valid base64-encoded JSON",
+                        )
+                    if _payload_version(payment) != X402_V2_VERSION:
+                        return payment_required_response(
+                            requirements_list,
+                            reason="PAYMENT-SIGNATURE requires x402Version 2",
+                        )
+                # Select the requirements for the network the client actually
+                # paid on (plan §4b.4); an unknown network is rejected outright.
+                # v2 payloads assert the network inside ``accepted`` (CAIP-2);
+                # _internal_network maps both placements to the internal name.
+                raw_network = _payload_network_raw(payment)
+                network = _internal_network(raw_network)
+                leg = requirements_by_network.get(network) if network else None
+                if leg is None and raw_network is None:
+                    # No network asserted: fall back to the Base requirements
+                    # so the EVM sanity checks report the mismatch, as before.
+                    leg = requirements_by_network.get(NETWORK)
+                if leg is None and len(requirements_list) == 1:
+                    # Single-network configs keep their exact pre-port behavior:
+                    # the one servable leg's sanity checks report the mismatch
+                    # (e.g. 'unsupported network (want "base")'), as before.
+                    leg = requirements_list[0]
+                if leg is None:
+                    return payment_invalid_response(
+                        requirements_list, "payment_invalid", "unsupported network"
+                    )
+                requirements = leg
+                failure = sanity_check_for_network(payment, requirements)
+                if failure is not None:
+                    return payment_invalid_response(requirements, "payment_invalid", failure)
+            if claim_replay_keys(replay_keys_for(payment, requirements)):
                 return payment_invalid_response(
                     requirements_list,
                     "duplicate_payment",
                     "this payment signature was already used",
                 )
+            if mpp_challenge_id is not None:
+                # The challenge is spent with the replay claim: a facilitator
+                # rejection from here needs a fresh challenge (the 402 below
+                # carries one), never a reuse of this binding.
+                _consume_mpp_challenge(mpp_challenge_id)
             try:
                 is_valid, invalid_reason, payer = await facilitator_verify(payment, requirements)
             except FacilitatorUnavailable:
@@ -1923,6 +2701,17 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
                         result["payer"] or payer,
                         atomic,
                     )
+                    # Receipts ride only on a successful settle: MPP
+                    # payments get Payment-Receipt, x402 v2 payments
+                    # PAYMENT-RESPONSE. v1 behavior is unchanged.
+                    if mpp_challenge_id is not None:
+                        response.headers["Payment-Receipt"] = mpp_receipt_header(
+                            mpp_challenge_id, result["transaction"] or ""
+                        )
+                    elif _payload_version(payment) == X402_V2_VERSION:
+                        response.headers["PAYMENT-RESPONSE"] = payment_response_header(
+                            result, requirements
+                        )
                 else:
                     log.error(
                         "x402 SETTLE FAILED: error=%s payer=%s amount_atomic=%s — "
@@ -1936,11 +2725,11 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
             _safe_record(tool, "x402", price_to_credits(price))
             return response
 
-        # No X-Payment: the monthly free bucket. Denied/exhausted calls never
+        # No payment credential: the monthly free bucket. Denied/exhausted calls never
         # consume credits; the deduction happens here, before serving, exactly
         # like the subscriber cap.
         # Always-paid aliases never draw from the free bucket: without
-        # a valid X-Payment they fall through to the 402 challenge
+        # a valid payment they fall through to the 402 challenge
         # below, so directory checkers and router dispatch see a price.
         if billing.free_tier_enabled() and not path.startswith(PAID_ROUTE_PREFIX):
             cost = price_to_credits(price)
@@ -1987,6 +2776,16 @@ def warn_if_payments_live() -> None:
                         "X402 payments LIVE — real USDC charges on Solana. "
                         "Confirm AZ LLC is formed before the first dollar arrives."
                     )
+    if mpp_enabled_flag() and not mpp_effective_enabled():
+        log.error(
+            "MPP_ENABLED=true but the x402 Base leg is not valid — MPP-evm "
+            "acceptance DISABLED (fail closed)."
+        )
+    if mpp_effective_enabled():
+        log.warning(
+            "MPP-evm acceptance LIVE — Authorization: Payment credentials "
+            "accepted for Base USDC charges alongside x402."
+        )
     if billing.stripe_flag_on() and not billing.stripe_effective_enabled():
         log.error(
             "STRIPE_ENABLED=true but STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET / "
