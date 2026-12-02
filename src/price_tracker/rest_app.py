@@ -359,6 +359,19 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             "claim": "glama_claim_rZE1zWvHzco25hY6XxC-qESh-btji64O",
         }
 
+    # --- mcprush ownership claim: public, always free -----------------------
+    # HTTP challenge for mcprush.com/ioconnex/price-tracker-mcp (claim filed
+    # 2026-11-30). Served verbatim as plain text, one token per line; the
+    # "/.well-known" prefix in EXEMPT_PREFIXES keeps x402 from
+    # 402-challenging it. Keep until mcprush emails the claim decision,
+    # then delete.
+    @app.get("/.well-known/mcprush.com-claim.txt", include_in_schema=False)
+    async def mcprush_claim():
+        return Response(
+            content="mcprush.com-9d93ea9e6b5ee40f22a9829a\n",
+            media_type="text/plain; charset=utf-8",
+        )
+
     # Always-paid alias (2026-10-24): same handler as /price, but the
     # middleware never free-tiers /paid/* — unpaid callers get the 402.
     @app.post("/paid/price")
