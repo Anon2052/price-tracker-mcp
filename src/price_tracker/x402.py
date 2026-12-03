@@ -82,6 +82,14 @@ X402_VERSION = 1
 X402_V2_VERSION = 2
 SUPPORTED_X402_VERSIONS = (X402_VERSION, X402_V2_VERSION)
 MAX_TIMEOUT_SECONDS = 300
+# PayAPI retest fix (2026-12-03): stock x402 exact clients do not set
+# validAfter=now — v2 clients use 0 and v1 clients backdate ~600s — so the
+# authorization sanity bound applies to the REMAINING lifetime
+# (validBefore - now), never the total window. The skew allowance covers
+# client clock drift + transit; the replay-claim TTL must always cover the
+# longest remaining lifetime we accept.
+CLOCK_SKEW_ALLOWANCE_SECONDS = 120
+REPLAY_CLAIM_TTL_SECONDS = MAX_TIMEOUT_SECONDS + 180
 # CAIP-2 network ids used by v2 PaymentRequirements.accepted entries.
 NETWORK_CAIP2 = "eip155:8453"
 BASE_CHAIN_ID = 8453
@@ -805,6 +813,11 @@ def _bazaar_target(
     with the tool name).
     """
     path = urllib.parse.urlsplit(resource).path or resource
+    # Paid aliases carry the same tool as their main route; strip the
+    # /paid/ prefix so /paid/* 402s get the same bazaar metadata
+    # (PayAPI retest 2026-12-03: /paid/* challenges omitted it).
+    if path.startswith("/paid/"):
+        path = "/" + path[len("/paid/") :]
     route = _BAZAAR_ROUTES.get(path)
     if route is not None:
         return "rest", route, route["tool"]
@@ -1176,14 +1189,17 @@ def sanity_check_failure(payment: dict, requirements: dict) -> str | None:
         valid_before = int(str(auth.get("validBefore", "0")))
         if not (valid_after <= now < valid_before):
             return "authorization outside validAfter/validBefore window"
-        # M-1: bound the authorization lifetime so the replay-claim TTL
-        # always covers it. Without this, a payer could submit an
-        # authorization valid for days while the seen-signature cache evicts
-        # after 300s, enabling pay-once/replay-for-free (the facilitator only
-        # rejects the spent nonce at /settle, which happens AFTER the
-        # response is served).
-        window = valid_before - valid_after
-        if window <= 0 or window > MAX_TIMEOUT_SECONDS:
+        # M-1 (revised 2026-12-03, PayAPI retest): bound the authorization's
+        # REMAINING lifetime so the replay-claim TTL always covers it. A
+        # total-window bound (validBefore - validAfter) rejects every stock
+        # client — v2 sets validAfter=0, v1 backdates ~600s — while the replay
+        # risk lives only in the remaining window: without a bound a payer
+        # could submit an authorization valid for days while the claim evicts
+        # after REPLAY_CLAIM_TTL_SECONDS, enabling pay-once/replay-for-free
+        # (the facilitator only rejects the spent nonce at /settle, which
+        # happens AFTER the response is served).
+        remaining = valid_before - now
+        if remaining > MAX_TIMEOUT_SECONDS + CLOCK_SKEW_ALLOWANCE_SECONDS:
             return "authorization validity window exceeds maximum"
         if not str(inner.get("signature", "")).startswith("0x"):
             return "missing signature"
@@ -1299,12 +1315,12 @@ def check_replay(signature: str) -> bool:
     correct within this process).
     """
     try:
-        return billing.claim_x402_signature(signature, time.time() + MAX_TIMEOUT_SECONDS)
+        return billing.claim_x402_signature(signature, time.time() + REPLAY_CLAIM_TTL_SECONDS)
     except Exception:  # noqa: BLE001 — DB failure must not break payments
         log.warning("x402 replay-claim DB unavailable; using in-memory fallback")
     now = time.time()
     with _seen_lock:
-        expired = [s for s, ts in _seen_signatures.items() if now - ts > MAX_TIMEOUT_SECONDS]
+        expired = [s for s, ts in _seen_signatures.items() if now - ts > REPLAY_CLAIM_TTL_SECONDS]
         for s in expired:
             del _seen_signatures[s]
         if signature in _seen_signatures:
