@@ -181,6 +181,14 @@ REST_TOOL_MAP = {
     # Always-paid alias: same tool as /price, never free-tiered.
     "/paid/price": "check_price",
     "/paid/best-price": "find_best_price",
+    # Per-tool paid MCP aliases (Bazaar catalog resources): the path fixes
+    # the tool, so pricing and discovery metadata key off it — without
+    # these entries the aliases fell through to the generic fallback
+    # price with no bazaar metadata, and CDP discovery never credited
+    # settled tools/call payments against them (diagnosed 2026-12-04).
+    "/paid/mcp/check_price": "check_price",
+    "/paid/mcp/make_affiliate_link": "make_affiliate_link",
+    "/paid/mcp/find_best_price": "find_best_price",
 }
 
 # Proposed per-tool price defaults in USDC. Pricing is a business decision —
@@ -504,7 +512,11 @@ def build_discovery_manifest() -> dict:
         }
     # One entry per REST path in REST_TOOL_MAP (the /paid/* aliases ride
     # along — they are real servable paths). Prices come from
-    # tool_price_usdc(), never a duplicated price table.
+    # tool_price_usdc(), never a duplicated price table. The per-tool
+    # /paid/mcp/<tool> catalog aliases are excluded: they are Bazaar
+    # discovery resources priced/challenged by the middleware, not
+    # servable HTTP routes, and listing them here would overstate the
+    # REST surface.
     resources = [
         {
             "type": "http",
@@ -514,6 +526,7 @@ def build_discovery_manifest() -> dict:
             "price_usdc": str(tool_price_usdc(tool)),
         }
         for rest_path, tool in REST_TOOL_MAP.items()
+        if not rest_path.startswith("/paid/mcp/")
     ]
     networks: list[dict] = []
     for name in requested_networks():
@@ -821,6 +834,14 @@ def _bazaar_target(
     route = _BAZAAR_ROUTES.get(path)
     if route is not None:
         return "rest", route, route["tool"]
+    if path.startswith("/mcp/"):
+        # Per-tool paid alias (/paid/mcp/<tool>, /paid/ stripped above):
+        # the path segment is authoritative — an empty-body directory
+        # probe still resolves the tool, so the challenge carries the
+        # same type=mcp bazaar metadata as the tools/call challenge.
+        segment = path[len("/mcp/") :].split("/", 1)[0]
+        if segment in _BAZAAR_TOOLS:
+            return "mcp", _BAZAAR_TOOLS[segment], segment
     if path == "/mcp" or path.startswith("/mcp/"):
         if tool_name not in _BAZAAR_TOOLS:
             tool_name = next(
