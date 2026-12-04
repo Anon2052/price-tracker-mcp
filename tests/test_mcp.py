@@ -7,6 +7,7 @@ import asyncio
 import pytest
 from fastmcp import Client
 
+from price_tracker import SERVER_VERSION
 from price_tracker import price as price_mod
 from price_tracker.mcp_server import mcp
 
@@ -34,6 +35,18 @@ def test_both_tools_registered():
             return {t.name for t in tools}
 
     assert _run(go()) == {"check_price", "make_affiliate_link", "find_best_price"}
+
+
+def test_server_info_version_matches_registry():
+    # Registry drift regression (2026-12-04): serverInfo must report the
+    # Official MCP Registry published version, pinned via SERVER_VERSION.
+    async def go():
+        async with Client(mcp) as client:
+            return client.server_info
+
+    info = _run(go())
+    assert info.name == "price-tracker-mcp"
+    assert info.version == SERVER_VERSION == "4.1.3"
 
 
 def test_tool_descriptions_present():

@@ -7,6 +7,7 @@ from dataclasses import asdict
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from . import SERVER_VERSION
 from . import affiliate as _affiliate
 from . import bestprice as _bestprice
 from . import price as _price
@@ -21,6 +22,7 @@ from .skills import (
 
 mcp = FastMCP(
     "price-tracker-mcp",
+    version=SERVER_VERSION,
     instructions=(
         "Price tracking tools. "
         "check_price: product page URL -> {price, currency, title, availability, source}. "
