@@ -208,6 +208,32 @@ TOOL_DESCRIPTIONS = {
     "find_best_price": "find_best_price: compare prices across reputable stores",
 }
 
+#: MCP tools with their own per-tool paid URL (2026-12-04 alias-mount
+#: round). rest_app mounts a single-tool MCP app at each /paid/mcp/<tool>
+#: (see mcp_server.TOOL_SERVERS), so the path is authoritative for pricing
+#: and discovery metadata — an empty-body probe still resolves the tool
+#: and its price, and the 402 challenge precedes any body validation.
+#: Before the mounts existed these URLs challenged correctly but a paid
+#: request 404'd (settle-then-404). Mirrors doc-convert-mcp (2026-11-21).
+PER_TOOL_MCP_TOOLS = frozenset({"check_price", "make_affiliate_link", "find_best_price"})
+
+_PER_TOOL_PATH_RE = re.compile(r"^/paid/mcp/([a-z0-9_]+)/?$")
+
+
+def _per_tool_name(path: str) -> str | None:
+    """Tool name for a per-tool MCP URL (``/paid/mcp/<tool>``), else None.
+
+    The optional trailing slash matters: the Mount serves both forms, so
+    both must price by the path tool — otherwise the slash form falls
+    through to the generic fallback price and a correctly-paid request
+    bounces as underpriced.
+    """
+    match = _PER_TOOL_PATH_RE.match(path)
+    if match and match.group(1) in PER_TOOL_MCP_TOOLS:
+        return match.group(1)
+    return None
+
+
 DEFAULT_PRICE_USDC = Decimal("0.008")
 
 
@@ -513,10 +539,10 @@ def build_discovery_manifest() -> dict:
     # One entry per REST path in REST_TOOL_MAP (the /paid/* aliases ride
     # along — they are real servable paths). Prices come from
     # tool_price_usdc(), never a duplicated price table. The per-tool
-    # /paid/mcp/<tool> catalog aliases are excluded: they are Bazaar
-    # discovery resources priced/challenged by the middleware, not
-    # servable HTTP routes, and listing them here would overstate the
-    # REST surface.
+    # /paid/mcp/<tool> URLs are listed as MCP resources (2026-12-04
+    # alias-mount round): single-tool MCP apps now serve them, so they
+    # are real paid endpoints — previously excluded as unservable
+    # catalog aliases, which stopped being true when the mounts landed.
     resources = [
         {
             "type": "http",
@@ -527,6 +553,15 @@ def build_discovery_manifest() -> dict:
         }
         for rest_path, tool in REST_TOOL_MAP.items()
         if not rest_path.startswith("/paid/mcp/")
+    ] + [
+        {
+            "type": "mcp",
+            "path": f"/paid/mcp/{tool}",
+            "method": "POST",
+            "tool": tool,
+            "price_usdc": str(tool_price_usdc(tool)),
+        }
+        for tool in sorted(PER_TOOL_MCP_TOOLS)
     ]
     networks: list[dict] = []
     for name in requested_networks():
@@ -2307,6 +2342,25 @@ async def _resolve_price(request: Request) -> tuple[Decimal, str] | None:
     Unparseable bodies fall back to the default price, never a 500.
     """
     path = request.url.path
+    path_tool = _per_tool_name(path)
+    if path_tool is not None:
+        # Per-tool URL: the path fixes the tool and its price, whatever
+        # the body carries (empty-body probes included). Discovery
+        # methods on POST bodies still resolve free so initialize /
+        # tools/list work pre-payment, as on /mcp — the single-tool
+        # mount behind this URL is a real MCP endpoint now, and a
+        # client must be able to handshake before it can pay.
+        if request.method == "POST":
+            try:
+                body = json.loads(await request.body())
+            except (ValueError, UnicodeDecodeError):
+                body = None
+            rpc_method = body.get("method") if isinstance(body, dict) else None
+            if rpc_method in JSONRPC_DISCOVERY_METHODS or (
+                isinstance(rpc_method, str) and rpc_method.startswith("notifications/")
+            ):
+                return None  # discovery stays free
+        return tool_price_usdc(path_tool), TOOL_DESCRIPTIONS[path_tool]
     if path.startswith("/mcp") and request.method == "POST":
         try:
             body = json.loads(await request.body())
@@ -2446,6 +2500,27 @@ async def _classify_request(request: Request) -> dict:
     in analytics as free/0).
     """
     path = request.url.path
+    path_tool = _per_tool_name(path)
+    if path_tool is not None:
+        # Per-tool URL: path-authoritative pricing (mirrors
+        # _resolve_price). Discovery methods stay free so the
+        # single-tool mount can handshake pre-payment.
+        if request.method == "POST":
+            try:
+                body = json.loads(await request.body())
+            except (ValueError, UnicodeDecodeError):
+                body = None
+            rpc_method = body.get("method") if isinstance(body, dict) else None
+            if rpc_method in JSONRPC_DISCOVERY_METHODS or (
+                isinstance(rpc_method, str) and rpc_method.startswith("notifications/")
+            ):
+                return {"priced": False, "tool": "mcp_discovery"}
+        return {
+            "priced": True,
+            "price": tool_price_usdc(path_tool),
+            "description": TOOL_DESCRIPTIONS[path_tool],
+            "tool": path_tool,
+        }
     if path.startswith("/mcp") and request.method == "POST":
         try:
             body = json.loads(await request.body())

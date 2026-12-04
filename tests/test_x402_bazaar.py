@@ -19,9 +19,12 @@ import jsonschema
 import pytest
 from fastapi.testclient import TestClient
 
+from price_tracker import bestprice as bestprice_mod
 from price_tracker import price as price_mod
 from price_tracker import x402 as x402_mod
 from price_tracker.rest_app import create_app
+
+from .test_payments import _mock_facilitator, _x_payment_header
 
 PAY_TO = "0xAbC1230000000000000000000000000000000000"
 PRODUCT_URL = "https://www.example.com/product"
@@ -268,8 +271,169 @@ def test_paid_mcp_unknown_tool_stays_uncatalogued(monkeypatch):
     assert "extensions" not in _decode_payment_required(resp)
 
 
-def test_manifest_resources_exclude_mcp_catalog_aliases():
+def test_manifest_resources_include_mcp_alias_resources():
+    # Alias-mount round (2026-12-04): the per-tool /paid/mcp/<tool> URLs
+    # are servable MCP endpoints now, so the manifest lists them as MCP
+    # resources (previously excluded as unservable catalog aliases).
     body = x402_mod.build_discovery_manifest()
-    paths = {r["path"] for r in body["resources"]}
-    assert "/paid/price" in paths and "/paid/best-price" in paths
-    assert not any(p.startswith("/paid/mcp/") for p in paths)
+    by_path = {r["path"]: r for r in body["resources"]}
+    assert by_path["/paid/price"]["type"] == "http"
+    assert by_path["/paid/best-price"]["type"] == "http"
+    for tool, price in (
+        ("check_price", "0.008"),
+        ("make_affiliate_link", "0.005"),
+        ("find_best_price", "0.03"),
+    ):
+        entry = by_path[f"/paid/mcp/{tool}"]
+        assert entry["type"] == "mcp"
+        assert entry["tool"] == tool
+        assert entry["price_usdc"] == price
+    assert not any(
+        r["type"] == "http" and r["path"].startswith("/paid/mcp/") for r in body["resources"]
+    )
+
+
+# --------------------------------------- per-tool alias mounts (2026-12-04)
+#
+# The price/bazaar fix above made the alias 402s correct, but no route
+# served /paid/mcp/<tool>: a paid request settled, then 404'd. The
+# mounts (mcp_server.TOOL_SERVERS) close that gap — a paid tools/call
+# now executes the tool on its single-tool endpoint.
+
+_ALIAS_CALL_CASES = [
+    ("check_price", "8000", {"url": PRODUCT_URL}, "42.0"),
+    ("make_affiliate_link", "5000", {"url": PRODUCT_URL, "tag": "mytag-20"}, "tag=mytag-20"),
+    ("find_best_price", "30000", {"query": "widget"}, "stubbed"),
+]
+
+
+def _mcp_sse_result(resp):
+    """Parse the JSON payload of the first SSE data event (streamable HTTP)."""
+    import json
+
+    assert resp.status_code == 200, resp.text
+    assert "text/event-stream" in resp.headers["content-type"]
+    for line in resp.text.splitlines():
+        if line.startswith("data: "):
+            return json.loads(line[len("data: ") :])
+    raise AssertionError(f"no data event in MCP response: {resp.text!r}")
+
+
+def _tools_call(tool, arguments):
+    return {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments},
+    }
+
+
+def _stub_tool_backends(monkeypatch):
+    monkeypatch.setattr(
+        price_mod,
+        "check_price",
+        lambda url: price_mod.PriceInfo(
+            price=42.0, currency="USD", title="T", availability=None, source="test"
+        ),
+    )
+    monkeypatch.setattr(
+        bestprice_mod, "find_best_price", lambda **kw: {"verdict": "stubbed", "offers": []}
+    )
+
+
+@pytest.mark.parametrize("tool,amount,arguments,expected_text", _ALIAS_CALL_CASES)
+def test_paid_mcp_alias_serves_tool_call(monkeypatch, tool, amount, arguments, expected_text):
+    # Settle-then-404 regression: a verified payment must EXECUTE the
+    # tool on the single-tool mount and return its output, not 404.
+    _enable(monkeypatch)
+    _mock_facilitator(monkeypatch)
+    _stub_tool_backends(monkeypatch)
+    with TestClient(create_app()) as xc:
+        resp = xc.post(
+            f"/paid/mcp/{tool}",
+            json=_tools_call(tool, arguments),
+            headers=_x_payment_header(value=amount),
+        )
+    result = _mcp_sse_result(resp)["result"]
+    assert result["isError"] is False
+    text = "".join(c["text"] for c in result["content"] if c.get("type") == "text")
+    assert expected_text in text
+
+
+def test_paid_mcp_alias_trailing_slash_serves(monkeypatch):
+    # The Mount serves the slash form too; it must price by the path
+    # tool (not the generic fallback) so a canonical payment serves.
+    _enable(monkeypatch)
+    _mock_facilitator(monkeypatch)
+    _stub_tool_backends(monkeypatch)
+    with TestClient(create_app()) as xc:
+        resp = xc.post(
+            "/paid/mcp/check_price/",
+            json=_tools_call("check_price", {"url": PRODUCT_URL}),
+            headers=_x_payment_header(value="8000"),
+        )
+    assert _mcp_sse_result(resp)["result"]["isError"] is False
+
+
+def test_paid_mcp_alias_discovery_stays_free(monkeypatch):
+    # The mount is a real MCP endpoint: initialize / tools/list must
+    # work pre-payment (as on /mcp) so a client can handshake, while
+    # tools/call still challenges (covered above).
+    _enable(monkeypatch)
+    with TestClient(create_app()) as xc:
+        init = xc.post(
+            "/paid/mcp/check_price",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "0"},
+                },
+            },
+        )
+        assert _mcp_sse_result(init)["result"]["serverInfo"]["name"] == (
+            "price-tracker-mcp-check_price"
+        )
+        listing = xc.post(
+            "/paid/mcp/check_price",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        )
+        tools = _mcp_sse_result(listing)["result"]["tools"]
+        assert [t["name"] for t in tools] == ["check_price"]
+
+
+def test_paid_mcp_alias_wrong_tool_isolated(monkeypatch):
+    # Single-tool isolation: the check_price mount does not serve
+    # make_affiliate_link, even paid at the mount's own price.
+    _enable(monkeypatch)
+    _mock_facilitator(monkeypatch)
+    _stub_tool_backends(monkeypatch)
+    with TestClient(create_app()) as xc:
+        resp = xc.post(
+            "/paid/mcp/check_price",
+            json=_tools_call("make_affiliate_link", {"url": PRODUCT_URL, "tag": "mytag-20"}),
+            headers=_x_payment_header(value="8000"),
+        )
+    result = _mcp_sse_result(resp)["result"]
+    assert result["isError"] is True
+    assert "Unknown tool" in result["content"][0]["text"]
+
+
+def test_per_tool_sets_stay_in_sync():
+    # The per-tool URL set, the mounted servers, the price map, and the
+    # bazaar table must name exactly the same tools — drift between
+    # them is what produced the attribution gap and settle-then-404.
+    from price_tracker.mcp_server import TOOL_SERVERS
+
+    assert set(x402_mod.PER_TOOL_MCP_TOOLS) == set(TOOL_SERVERS)
+    assert set(x402_mod.PER_TOOL_MCP_TOOLS) == set(x402_mod.TOOL_PRICE_DEFAULTS)
+    assert set(x402_mod.PER_TOOL_MCP_TOOLS) == set(x402_mod._BAZAAR_TOOLS)
+    for tool in x402_mod.PER_TOOL_MCP_TOOLS:
+        assert x402_mod.REST_TOOL_MAP[f"/paid/mcp/{tool}"] == tool
+        assert x402_mod._per_tool_name(f"/paid/mcp/{tool}") == tool
+        assert x402_mod._per_tool_name(f"/paid/mcp/{tool}/") == tool
+    assert x402_mod._per_tool_name("/paid/mcp/not_a_tool") is None
+    assert x402_mod._per_tool_name("/mcp") is None

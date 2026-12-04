@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 
 from fastapi import FastAPI, Request
@@ -33,7 +34,7 @@ from .bestprice import BestPriceError
 from .billing import router as billing_router
 from .billing import stripe_effective_enabled
 from .legal_docs import LANDING_PAGE, PRIVACY_POLICY, REFUND_POLICY, SUPPORT_PAGE, TERMS_OF_SERVICE
-from .mcp_server import mcp
+from .mcp_server import TOOL_SERVERS, mcp
 from .price import PriceError
 from .x402 import (
     X402PaymentMiddleware,
@@ -192,25 +193,32 @@ class AffiliateRequest(BaseModel):
 
 
 class _BareMcpAsgi:
-    """Serve the MCP ASGI app on the bare /mcp path (no trailing slash).
+    """Serve the MCP ASGI app on a bare mount path (no trailing slash).
 
     Starlette's Mount only matches /mcp/*, so the router 307-redirects the
     bare /mcp to /mcp/ — and many MCP clients don't follow redirects. This
     endpoint serves the same ASGI app directly, mirroring the child scope a
-    Mount would build (path "/" with root_path extended by "/mcp").
+    Mount would build (path "/" with root_path extended by the mount path).
+    ``mount_path`` defaults to "/mcp" (the canonical surface); per-tool
+    mounts pass their own "/paid/mcp/<tool>" path (2026-12-04).
     """
 
-    def __init__(self, mcp_asgi):  # noqa: ANN001, ANN204
+    def __init__(self, mcp_asgi, mount_path: str = "/mcp"):  # noqa: ANN001, ANN204
         self.mcp_asgi = mcp_asgi
+        self.mount_path = mount_path
         # SlowAPI's middleware builds a route name from endpoint.__name__;
-        # plain instances don't have one, so provide it.
-        self.__name__ = "mcp_bare_path"
+        # plain instances don't have one, so provide it. Per-tool mounts
+        # get unique names derived from their mount path.
+        if mount_path == "/mcp":
+            self.__name__ = "mcp_bare_path"
+        else:
+            self.__name__ = "mcp_bare_path_" + mount_path.strip("/").replace("/", "_")
         self.__module__ = __name__
 
     async def __call__(self, scope, receive, send):  # noqa: ANN001, ANN202
         bare = dict(scope)
         bare["path"] = "/"
-        bare["root_path"] = scope.get("root_path", "") + "/mcp"
+        bare["root_path"] = scope.get("root_path", "") + self.mount_path
         await self.mcp_asgi(bare, receive, send)
 
 
@@ -226,6 +234,26 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     # H-5: the MCP surface gets its own per-IP rate limiter — SlowAPI's
     # default_limits cannot cover a Starlette Mount (see _McpRateLimitMiddleware).
     mcp_asgi = _McpRateLimitMiddleware(mcp_asgi, _parse_per_minute(limit), _mcp_scope_key)
+
+    # Per-tool MCP apps (2026-12-04 alias-mount round): one single-tool
+    # FastMCP app per tool, mounted at /paid/mcp/<tool> below. Each app has
+    # its own lifespan; all lifespans are composed into the parent app's.
+    tool_asgis: dict[str, object] = {}
+    lifespans = [mcp_lifespan]
+    for tool_name, tool_srv in TOOL_SERVERS.items():
+        tool_asgi = tool_srv.http_app(path="/", transport="streamable-http", stateless_http=True)
+        lifespans.append(tool_asgi.lifespan)  # capture BEFORE wrapping
+        tool_asgis[tool_name] = _McpRateLimitMiddleware(
+            tool_asgi, _parse_per_minute(limit), _mcp_scope_key
+        )
+
+    @asynccontextmanager
+    async def _combined_lifespan(app):  # noqa: ANN001, ANN202
+        async with AsyncExitStack() as stack:
+            for sub_lifespan in lifespans:
+                await stack.enter_async_context(sub_lifespan(app))
+            yield
+
     app = FastAPI(
         title="price-tracker-mcp",
         version=__version__,
@@ -233,7 +261,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             "Price tracking API: check_price (SSRF-guarded) + find_best_price "
             "(multi-source comparison) + make_affiliate_link."
         ),
-        lifespan=mcp_lifespan,
+        lifespan=_combined_lifespan,
     )
 
     # x402 metering (env-gated, OFF by default) runs outermost.
@@ -407,6 +435,30 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
 
     # MCP over streamable HTTP, mounted at /mcp (stateless: safe to mount).
     app.mount("/mcp", mcp_asgi)
+
+    # Per-tool paid MCP URLs (2026-12-04 alias-mount round): one
+    # single-tool MCP app per tool at /paid/mcp/<tool>, so a paid
+    # tools/call to a cataloged alias URL actually executes the tool
+    # instead of settling into a 404. The middleware prices and
+    # challenges these URLs by the path tool (see x402._per_tool_name),
+    # and the 402's resource URL is the per-tool URL itself, so the
+    # Bazaar indexer credits settled payments against each tool's own
+    # resource.
+    for tool_name, tool_asgi in tool_asgis.items():
+        app.mount(f"/paid/mcp/{tool_name}", tool_asgi)
+
+    # Bare per-tool paths (no trailing slash): a Mount only matches
+    # /paid/mcp/<tool>/*, so exact-match Routes serve the bare path
+    # directly instead of 307-redirecting (see _BareMcpAsgi).
+    for tool_name, tool_asgi in tool_asgis.items():
+        app.router.routes.append(
+            Route(
+                f"/paid/mcp/{tool_name}",
+                _BareMcpAsgi(tool_asgi, f"/paid/mcp/{tool_name}"),
+                methods=["GET", "POST", "DELETE"],
+                include_in_schema=False,
+            )
+        )
 
     # Bare /mcp must not 307-redirect: serve the MCP app directly (see
     # _BareMcpAsgi). Appended after the mount; the mount's regex can't match
