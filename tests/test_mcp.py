@@ -9,7 +9,7 @@ from fastmcp import Client
 
 from price_tracker import SERVER_VERSION
 from price_tracker import price as price_mod
-from price_tracker.mcp_server import mcp
+from price_tracker.mcp_server import TOOL_SERVERS, mcp
 
 
 def _run(coro):
@@ -39,14 +39,36 @@ def test_both_tools_registered():
 
 def test_server_info_version_matches_registry():
     # Registry drift regression (2026-12-04): serverInfo must report the
-    # Official MCP Registry published version, pinned via SERVER_VERSION.
-    async def go():
-        async with Client(mcp) as client:
+    # Official MCP Registry published version, pinned via SERVER_VERSION
+    # on the aggregate server and every per-tool server alike.
+    async def go(server):
+        async with Client(server) as client:
             return client.server_info
 
-    info = _run(go())
+    info = _run(go(mcp))
     assert info.name == "price-tracker-mcp"
     assert info.version == SERVER_VERSION == "4.1.3"
+    for tool_name, server in TOOL_SERVERS.items():
+        tool_info = _run(go(server))
+        assert tool_info.name == f"price-tracker-mcp-{tool_name}"
+        assert tool_info.version == SERVER_VERSION
+
+
+def test_tool_servers_expose_exactly_one_tool():
+    # Alias-mount round (2026-12-04): each /paid/mcp/<tool> mount serves
+    # exactly its own tool — the same registration as the aggregate
+    # server, nothing more.
+    async def go(server):
+        async with Client(server) as client:
+            return {t.name: t for t in await client.list_tools()}
+
+    aggregate = _run(go(mcp))
+    assert set(TOOL_SERVERS) == {"check_price", "find_best_price", "make_affiliate_link"}
+    for tool_name, server in TOOL_SERVERS.items():
+        tools = _run(go(server))
+        assert set(tools) == {tool_name}
+        assert tools[tool_name].title == aggregate[tool_name].title
+        assert tools[tool_name].description == aggregate[tool_name].description
 
 
 def test_tool_descriptions_present():

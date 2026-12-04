@@ -149,3 +149,58 @@ def skill_readme() -> str:
 
 # SEP-2640 skills extension: skills/list + skills/get (+ capability declaration).
 mcp.add_extension(SkillsExtension())
+
+
+# --- Per-tool servers (2026-12-04 alias-mount round) ------------------------
+# Each cataloged tool is ALSO registered on its own single-tool FastMCP
+# server so rest_app can mount it at /paid/mcp/<tool>. The Bazaar indexer
+# catalogs a resource per URL, so every tool gets its own paid URL whose
+# endpoint serves exactly that one tool. Registrations reuse the SAME
+# function objects and the SAME name/title/annotations as the aggregate
+# server above — the tool objects are identical, only the server (and
+# therefore the mount URL) differs. Without these mounts the alias URLs
+# challenged correctly (2026-12-04 price/bazaar fix) but a paid request
+# fell through the router to a 404 — settle-then-404. Mirrors the
+# doc-convert-mcp per-tool pattern (2026-11-21).
+
+
+def _single_tool_server(tool_name: str, title: str, annotations, fn) -> FastMCP:  # noqa: ANN001, ANN202
+    srv = FastMCP(
+        f"price-tracker-mcp-{tool_name}",
+        version=SERVER_VERSION,
+        instructions=(
+            f"Single-tool endpoint for the price-tracker-mcp {tool_name} tool. "
+            "This server exposes exactly one tool; the full tool set lives "
+            "on the aggregate price-tracker-mcp server."
+        ),
+    )
+    srv.tool(name=tool_name, title=title, annotations=annotations)(fn)
+    return srv
+
+
+TOOL_SERVERS: dict[str, FastMCP] = {
+    "check_price": _single_tool_server(
+        "check_price",
+        "Check Product Price",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+        ),
+        check_price,
+    ),
+    "find_best_price": _single_tool_server(
+        "find_best_price",
+        "Find Best Price Across Stores",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+        ),
+        find_best_price,
+    ),
+    "make_affiliate_link": _single_tool_server(
+        "make_affiliate_link",
+        "Build Affiliate Link",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        ),
+        make_affiliate_link,
+    ),
+}

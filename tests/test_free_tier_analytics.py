@@ -575,3 +575,52 @@ def test_paid_alias_serves_valid_payment(free_client, monkeypatch):
     )
     assert r.status_code in (200, 422), r.text
     assert billing.get_free_tier_usage(IP_A)["credits_used"] == 0.0
+
+
+# --------------------------------------- per-tool MCP aliases (2026-12-04)
+
+
+def _alias_call(client, tool="make_affiliate_link", ip=IP_A, **headers):
+    body = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": {"url": "https://www.amazon.com/dp/B0X", "tag": "t-20"},
+        },
+    }
+    return client.post(f"/paid/mcp/{tool}", json=body, headers={"X-Forwarded-For": ip, **headers})
+
+
+def test_paid_mcp_alias_unpaid_402s_and_never_touches_bucket(free_client):
+    """The per-tool MCP alias is always-paid like every /paid/* route:
+    an unpaid tools/call 402s instead of drawing free credits, and the
+    aggregate /mcp surface still serves free afterwards."""
+    r = _alias_call(free_client)
+    assert r.status_code == 402
+    assert r.json()["error"] == "payment_required"
+    assert billing.get_free_tier_usage(IP_A)["credits_used"] == 0.0
+    r = free_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "make_affiliate_link",
+                "arguments": {"url": "https://www.amazon.com/dp/B0X", "tag": "t-20"},
+            },
+        },
+        headers=_free_headers(),
+    )
+    assert r.status_code == 200, r.text
+
+
+def test_paid_mcp_alias_serves_valid_payment(free_client, monkeypatch):
+    """A verified X-Payment executes the tool on the single-tool mount
+    (settle-then-404 regression) without touching the free bucket."""
+    _mock_facilitator(monkeypatch)
+    r = _alias_call(free_client, **_x_payment_header(value="5000", signature="0xPaidMcpAlias1"))
+    assert r.status_code == 200, r.text
+    assert billing.get_free_tier_usage(IP_A)["credits_used"] == 0.0
