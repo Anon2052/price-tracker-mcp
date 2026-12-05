@@ -181,6 +181,13 @@ REST_TOOL_MAP = {
     # Always-paid alias: same tool as /price, never free-tiered.
     "/paid/price": "check_price",
     "/paid/best-price": "find_best_price",
+    # Always-paid alias for /affiliate (REST-alias round, 2026-12-04):
+    # the 2026-10-24 paid-route batch added /paid/price and
+    # /paid/best-price but missed affiliate, so /paid/affiliate fell
+    # through to the generic fallback price — and with no route
+    # registered it settled, then 404'd. Both halves are fixed
+    # together (this entry + the route in rest_app).
+    "/paid/affiliate": "make_affiliate_link",
     # Per-tool paid MCP aliases (Bazaar catalog resources): the path fixes
     # the tool, so pricing and discovery metadata key off it — without
     # these entries the aliases fell through to the generic fallback
@@ -2386,7 +2393,24 @@ async def _resolve_price(request: Request) -> tuple[Decimal, str] | None:
     if path.startswith("/billing"):
         # Billing flow has its own enablement logic; never x402-gated.
         return None
-    return _default_price(path)
+    if path == "/paid" or path.startswith(PAID_ROUTE_PREFIX):
+        # Unknown /paid/* path (aggregate /paid/mcp, unknown tool,
+        # trailing-slash forms, ...): no route serves it, so it must
+        # never be challenged — a payer would settle into a 404
+        # (settle-then-404 class, REST-alias round 2026-12-04). The
+        # middleware challenges only known paid paths (REST_TOOL_MAP
+        # + per-tool aliases, resolved above); anything else under
+        # /paid/ passes through and the router answers 404. Mirrored
+        # in _classify_request.
+        return None
+    # Any other unknown path is likewise unservable (every served
+    # POST route is in REST_TOOL_MAP, proven by
+    # test_every_rest_route_prices_from_the_map): never challenged,
+    # so no payer can settle into a 404. The generic fallback price
+    # now applies only inside /mcp handling above, where the MCP
+    # layer itself serves the response. Mirrored in
+    # _classify_request.
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -2567,8 +2591,13 @@ async def _classify_request(request: Request) -> dict:
             "description": TOOL_DESCRIPTIONS[tool],
             "tool": tool,
         }
-    price, description = _default_price(path)
-    return {"priced": True, "price": price, "description": description, "tool": f"rest:{path}"}
+    if path == "/paid" or path.startswith(PAID_ROUTE_PREFIX):
+        # Unknown /paid/* path: unservable, never challenged (mirrors
+        # _resolve_price) — counted as free/0 like discovery probes.
+        return {"priced": False, "tool": "paid_unknown"}
+    # Any other unknown path: likewise unservable, never challenged
+    # (mirrors _resolve_price) — counted as free/0.
+    return {"priced": False, "tool": "rest_unknown"}
 
 
 def _safe_record(tool: str, plan_type: str, credits: float) -> None:
