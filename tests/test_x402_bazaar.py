@@ -263,12 +263,14 @@ def test_paid_mcp_alias_requirements_carry_output_schema():
     assert body["params"]["name"] == "find_best_price"
 
 
-def test_paid_mcp_unknown_tool_stays_uncatalogued(monkeypatch):
+def test_paid_mcp_unknown_tool_not_challenged(monkeypatch):
+    # REST-alias round (2026-12-04): an unknown /paid/* path has no
+    # route behind it, so it must never be challenged — a payer would
+    # settle into a 404. It passes through and the router answers 404.
     _enable(monkeypatch)
     xc = TestClient(create_app())
     resp = xc.post("/paid/mcp/not_a_tool", json={})
-    assert resp.status_code == 402
-    assert "extensions" not in _decode_payment_required(resp)
+    assert resp.status_code == 404
 
 
 def test_manifest_resources_include_mcp_alias_resources():
@@ -437,3 +439,95 @@ def test_per_tool_sets_stay_in_sync():
         assert x402_mod._per_tool_name(f"/paid/mcp/{tool}/") == tool
     assert x402_mod._per_tool_name("/paid/mcp/not_a_tool") is None
     assert x402_mod._per_tool_name("/mcp") is None
+
+
+# --------------------------------------- always-paid REST aliases (2026-12-04)
+#
+# Regression: the 2026-10-24 paid-route batch added /paid/price and
+# /paid/best-price but missed /paid/affiliate. The cataloged alias was
+# absent from REST_TOOL_MAP, so its 402 charged the generic fallback
+# instead of make_affiliate_link's canonical $0.005 — and no route
+# served it, so a paid request settled, then 404'd. Both halves are
+# fixed together.
+
+_REST_BODIES = {
+    "check_price": {"url": PRODUCT_URL},
+    "make_affiliate_link": {"url": PRODUCT_URL, "tag": "mytag-20"},
+    "find_best_price": {"upc": "887276925174"},
+}
+
+
+def _atomic(price_usdc: Decimal) -> str:
+    return str(int(price_usdc * 1_000_000))
+
+
+def test_paid_affiliate_challenge_price_and_bazaar(monkeypatch):
+    _enable(monkeypatch)
+    xc = TestClient(create_app())
+    resp = xc.post("/paid/affiliate", json=_REST_BODIES["make_affiliate_link"])
+    assert resp.status_code == 402
+    challenge = _decode_payment_required(resp)
+    assert challenge["resource"]["url"].endswith("/paid/affiliate")
+    assert challenge["accepts"][0]["amount"] == "5000"
+    bazaar = challenge["extensions"]["bazaar"]
+    _validate_bazaar(bazaar)
+    assert bazaar["info"]["input"]["type"] == "http"
+    assert bazaar["info"]["input"]["method"] == "POST"
+    assert bazaar["info"]["input"]["body"]["tag"] == "mytag-20"
+    # Body carries the same extension + v1 outputSchema envelope.
+    assert resp.json()["extensions"]["bazaar"]["info"]["input"]["type"] == "http"
+    assert resp.json()["paymentRequirements"]["outputSchema"]["input"]["method"] == "POST"
+
+
+def test_paid_affiliate_serves_after_payment(monkeypatch):
+    # Settle-then-404 regression: a verified payment at the canonical
+    # amount must EXECUTE make_affiliate_link, not 404.
+    _enable(monkeypatch)
+    _mock_facilitator(monkeypatch)
+    with TestClient(create_app()) as xc:
+        resp = xc.post(
+            "/paid/affiliate",
+            json=_REST_BODIES["make_affiliate_link"],
+            headers=_x_payment_header(value="5000"),
+        )
+    assert resp.status_code == 200, resp.text
+    assert "mytag-20" in resp.json()["url"]
+
+
+def test_every_rest_route_prices_from_the_map(monkeypatch):
+    # No REST route may fall through to the generic fallback price:
+    # every served POST path outside /mcp and the per-tool mounts is
+    # in REST_TOOL_MAP, every map key is served, and each unpaid
+    # challenge charges its tool's canonical amount with bazaar.
+    app = create_app()
+    post_paths = {
+        route.path for route in app.routes if "POST" in (getattr(route, "methods", None) or set())
+    }
+    per_tool = {f"/paid/mcp/{tool}" for tool in x402_mod.PER_TOOL_MCP_TOOLS}
+    rest_paths = post_paths - {"/mcp"} - per_tool
+    assert rest_paths == set(x402_mod.REST_TOOL_MAP) - per_tool
+    assert set(x402_mod.REST_TOOL_MAP) <= post_paths
+
+    _enable(monkeypatch)
+    xc = TestClient(app)
+    for path, tool in sorted(x402_mod.REST_TOOL_MAP.items()):
+        if path in per_tool:
+            continue  # MCP-alias challenges covered above
+        resp = xc.post(path, json=_REST_BODIES[tool])
+        assert resp.status_code == 402, path
+        challenge = _decode_payment_required(resp)
+        assert challenge["accepts"][0]["amount"] == _atomic(x402_mod.TOOL_PRICE_DEFAULTS[tool]), (
+            path
+        )
+        _validate_bazaar(challenge["extensions"]["bazaar"])
+
+
+def test_unknown_paths_are_never_challenged(monkeypatch):
+    # Unknown paths (incl. /paid/* misses and the aggregate
+    # /paid/mcp) have no route behind them: never challenged, so no
+    # payer can settle into a 404. The router answers 404 directly.
+    _enable(monkeypatch)
+    xc = TestClient(create_app())
+    for path in ("/paid", "/paid/mcp", "/paid/nope", "/paid/affiliate/extra", "/nope", "/a/b"):
+        resp = xc.post(path, json={})
+        assert resp.status_code == 404, path

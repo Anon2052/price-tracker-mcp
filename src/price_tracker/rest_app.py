@@ -428,6 +428,12 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             path=body.path,
         )
 
+    # Always-paid alias (2026-12-04): same handler as /affiliate, but
+    # the middleware never free-tiers /paid/* — unpaid callers get the
+    # 402. The 2026-10-24 paid-route batch added /paid/price and
+    # /paid/best-price but missed affiliate, leaving this cataloged
+    # alias unserved (settle-then-404).
+    @app.post("/paid/affiliate")
     @app.post("/affiliate")
     @limiter.limit(limit)
     async def affiliate(request: Request, body: AffiliateRequest):  # noqa: ANN001, ANN202
