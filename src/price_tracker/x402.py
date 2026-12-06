@@ -975,7 +975,7 @@ def _bazaar_target(
         # Per-tool paid alias (/paid/mcp/<tool>, /paid/ stripped above):
         # the path segment is authoritative — an empty-body directory
         # probe still resolves the tool, so the challenge carries the
-        # same type=mcp bazaar metadata as the tools/call challenge.
+        # same bazaar metadata as the tools/call challenge.
         segment = path[len("/mcp/") :].split("/", 1)[0]
         if segment in _BAZAAR_TOOLS:
             return "mcp", _BAZAAR_TOOLS[segment], segment
@@ -1055,25 +1055,54 @@ def _bazaar_extension(resource: str, description: str, tool_name: str | None = N
         }
         output_example_schema: dict = {"type": "object"}
     else:
+        # Per-tool MCP resources are declared in the HTTP input form —
+        # the same shape as the REST routes that DO catalog. The earlier
+        # type:"mcp" declaration left CDP's validator no HTTP method to
+        # check ("bazaar.info.input.method: Skipped: input type is not
+        # http", verified against the live challenges 2026-11-21 on
+        # doc-convert) and no /paid/mcp resource has ever cataloged
+        # despite settled payments. The declared body is the JSON-RPC
+        # tools/call envelope the route actually accepts — identical to
+        # the v1 outputSchema bodyFields.
         info_input = {
-            "type": "mcp",
-            "toolName": name,
-            "description": meta["description"],
-            "transport": "streamable-http",
-            "inputSchema": copy.deepcopy(meta["input_schema"]),
-            "example": copy.deepcopy(meta["example_args"]),
+            "type": "http",
+            "method": "POST",
+            "bodyType": meta.get("body_type", "json"),
+            "body": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": copy.deepcopy(meta["example_args"]),
+                },
+            },
         }
         input_schema_block = {
             "type": "object",
             "properties": {
-                "type": {"type": "string", "const": "mcp"},
-                "toolName": {"type": "string"},
-                "inputSchema": {"type": "object"},
-                "description": {"type": "string"},
-                "transport": {"type": "string", "enum": ["streamable-http", "sse"]},
-                "example": {"type": "object"},
+                "type": {"type": "string", "const": "http"},
+                "method": {"type": "string", "enum": ["POST", "PUT", "PATCH"]},
+                "bodyType": {"type": "string", "enum": ["json", "form-data", "text"]},
+                "body": {
+                    "type": "object",
+                    "properties": {
+                        "jsonrpc": {"type": "string", "const": "2.0"},
+                        "id": {"type": "integer"},
+                        "method": {"type": "string", "const": "tools/call"},
+                        "params": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "const": name},
+                                "arguments": copy.deepcopy(meta["input_schema"]),
+                            },
+                            "required": ["name", "arguments"],
+                        },
+                    },
+                    "required": ["jsonrpc", "method", "params"],
+                },
             },
-            "required": ["type", "toolName", "inputSchema"],
+            "required": ["type", "method", "bodyType", "body"],
             "additionalProperties": False,
         }
         output_example_schema = {}
@@ -1759,6 +1788,43 @@ def _enrich_v2_payload(payment_payload: dict, requirements: dict) -> dict:
     return enriched
 
 
+def _log_extension_responses(resp: httpx.Response, operation: str) -> None:
+    """Surface the CDP facilitator's EXTENSION-RESPONSES header.
+
+    CDP reports Bazaar discovery outcomes ONLY in this header (base64 JSON;
+    the ``bazaar`` key carries status success / processing / rejected plus
+    ``rejectedReason``) — never in the JSON body. Logging it turns every
+    verify/settle into a cataloging diagnostic. Never raises: diagnostics
+    must never break a payment.
+    """
+    try:
+        raw = resp.headers.get("extension-responses")
+        if not raw:
+            return
+        try:
+            decoded = json.loads(base64.b64decode(raw))
+        except Exception:  # noqa: BLE001 — diagnostics must never break payments
+            log.warning("x402 %s: unparseable EXTENSION-RESPONSES header", operation)
+            return
+        bazaar = decoded.get("bazaar") if isinstance(decoded, dict) else None
+        if isinstance(bazaar, dict):
+            # WARNING on purpose, not INFO: production runs plain
+            # ``uvicorn <pkg>.rest_app:app`` with no log config, so app
+            # INFO never reaches the log stream (root stays at WARNING
+            # with only the last-resort handler). Discovery verdicts are
+            # the canary's evidence — they must be visible in Render logs.
+            if bazaar.get("status") == "rejected":
+                log.warning(
+                    "x402 %s: bazaar discovery REJECTED: %s",
+                    operation,
+                    bazaar.get("rejectedReason"),
+                )
+            else:
+                log.warning("x402 %s: bazaar discovery status=%s", operation, bazaar.get("status"))
+    except Exception:  # noqa: BLE001 — belt and braces: never raise into payments
+        log.warning("x402 %s: EXTENSION-RESPONSES logging failed", operation, exc_info=True)
+
+
 def _facilitator_body(payment_payload: dict, requirements: dict) -> dict:
     """Shape the facilitator /verify + /settle request body by envelope.
 
@@ -1793,6 +1859,7 @@ async def facilitator_verify(
             )
     except (httpx.HTTPError, OSError) as exc:
         raise FacilitatorUnavailable(str(exc)) from exc
+    _log_extension_responses(resp, "/verify")
     if resp.status_code >= 500:
         raise FacilitatorUnavailable(f"facilitator HTTP {resp.status_code}")
     try:
@@ -1819,6 +1886,7 @@ async def facilitator_settle(payment_payload: dict, requirements: dict) -> dict:
             )
     except (httpx.HTTPError, OSError) as exc:
         raise FacilitatorUnavailable(str(exc)) from exc
+    _log_extension_responses(resp, "/settle")
     try:
         data = resp.json()
     except ValueError as exc:
