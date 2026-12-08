@@ -2503,6 +2503,35 @@ def _challenge_response(content: dict, requirements: dict | list[dict]) -> JSONR
     return response
 
 
+def _is_mcp_path(path: str) -> bool:
+    return (
+        path == "/mcp"
+        or path.startswith("/mcp/")
+        or path == "/paid/mcp"
+        or path.startswith("/paid/mcp/")
+    )
+
+
+def _error_response(path: str, status_code: int, content: dict) -> JSONResponse:
+    """REST error shape on REST paths; JSON-RPC envelope on /mcp.
+
+    The 402 payment challenges deliberately keep the x402 wire shape on
+    every path (the x402 protocol and the CDP Bazaar catalog depend on
+    it); only the non-payment 429/503 errors are enveloped for MCP.
+    """
+    if _is_mcp_path(path):
+        code = -32000 if status_code == 429 else -32603
+        data = {k: v for k, v in content.items() if k != "message"}
+        error: dict = {"code": code, "message": content.get("message", "Error")}
+        if data:
+            error["data"] = data
+        return JSONResponse(
+            status_code=status_code,
+            content={"jsonrpc": "2.0", "id": None, "error": error},
+        )
+    return JSONResponse(status_code=status_code, content=content)
+
+
 def payment_required_response(
     requirements: dict | list[dict], reason: str | None = None
 ) -> JSONResponse:
@@ -2544,16 +2573,17 @@ def free_tier_exhausted_response(usage: dict, requirements: dict | list[dict]) -
     return _challenge_response(content, requirements)
 
 
-def subscriber_limit_response(usage: dict) -> JSONResponse:
+def subscriber_limit_response(usage: dict, path: str = "") -> JSONResponse:
     """HTTP 429 for a subscriber key that exceeded its monthly fair-use cap.
 
     Never silently serves: the body carries the credit cap, the current
     credit usage, the reset date (first of next month, UTC), and the x402
     per-call fallback so the subscriber can keep working right now.
     """
-    return JSONResponse(
-        status_code=429,
-        content={
+    return _error_response(
+        path,
+        429,
+        {
             "error": "subscriber_monthly_cap_exceeded",
             "message": (
                 f"Monthly fair-use credit cap reached: {usage['credits_used']} of "
@@ -2903,7 +2933,7 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
             cost = price_to_credits(resolved[0]) if resolved is not None else 0.0
             usage = billing.record_subscriber_usage(sub_key, cost)
             if not usage["allowed"]:
-                return subscriber_limit_response(usage)
+                return subscriber_limit_response(usage, path)
             response = await call_next(request)
             _safe_record(classified["tool"], "subscriber", cost)
             return response
@@ -2931,9 +2961,10 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
             # Solana fee payer could not be resolved): fail closed rather
             # than serve a paid endpoint for free.
             log.error("x402 enabled but no servable network legs — failing closed")
-            return JSONResponse(
-                status_code=503,
-                content={
+            return _error_response(
+                path,
+                503,
+                {
                     "error": "payment_verification_unavailable",
                     "message": FACILITATOR_DOWN_MESSAGE,
                 },
@@ -3041,9 +3072,10 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
                 is_valid, invalid_reason, payer = await facilitator_verify(payment, requirements)
             except FacilitatorUnavailable:
                 # Fail closed: never serve paid content without verification.
-                return JSONResponse(
-                    status_code=503,
-                    content={
+                return _error_response(
+                    path,
+                    503,
+                    {
                         "error": "payment_verification_unavailable",
                         "message": FACILITATOR_DOWN_MESSAGE,
                     },
