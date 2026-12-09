@@ -16,10 +16,17 @@ deliver that here:
    itself — argument-validation failures and unknown-tool calls — into
    the same shape, and appends the tool's usage hint to any tool error
    that still lacks one.
+4. ``transport_error_rewrite`` covers the JSON-RPC errors the MCP SDK
+   produces below FastMCP (bare "Invalid request parameters" /
+   "Method not found" and raw validation dumps for malformed
+   envelopes): the ASGI envelope middleware in ``rest_app`` calls it
+   to attach the same kind of hint, built from the request that
+   triggered the error.
 """
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from fastmcp.exceptions import NotFoundError, ToolError, ValidationError
@@ -99,6 +106,232 @@ def unknown_tool_message(tool_name: str, available: tuple[str, ...]) -> str:
         f"this server provides {len(available)} tool(s): {names}. "
         "Call tools/list to see each tool's arguments, then retry with one of those names.",
     )
+
+
+# --- Transport-level JSON-RPC errors (below FastMCP) -----------------------
+# The MCP SDK rejects some malformed requests before FastMCP middleware
+# ever runs: tools/call with non-object "arguments" or a missing/invalid
+# tool "name", missing params, initialize without params, unknown
+# methods, and non-object request bodies. Those come back as bare
+# -32602 "Invalid request parameters" / -32601 "Method not found"
+# errors, or as raw validation dumps naming an internal docs host.
+# transport_error_rewrite() turns exactly those shapes into hinted
+# errors; everything else (successes, tool isError results, parse
+# errors, payment challenges) is left byte-identical by the caller.
+
+TOOL_NAMES: tuple[str, ...] = ("check_price", "find_best_price", "make_affiliate_link")
+
+# A valid "arguments" object per tool, for structured error examples.
+TOOL_EXAMPLE_ARGUMENTS: dict[str, dict] = {
+    "check_price": {"url": "https://www.example-store.com/product/123"},
+    "find_best_price": {"query": "Samsung Galaxy S25 Ultra 256GB", "condition": "new"},
+    "make_affiliate_link": {"url": "https://www.amazon.com/dp/B0EXAMPLE", "tag": "mytag-20"},
+}
+
+SUPPORTED_METHODS: tuple[str, ...] = (
+    "initialize",
+    "ping",
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/read",
+    "resources/templates/list",
+    "prompts/list",
+    "prompts/get",
+    "logging/setLevel",
+    "notifications/*",
+)
+
+_INITIALIZE_EXAMPLE_PARAMS: dict = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {},
+    "clientInfo": {"name": "my-client", "version": "1.0.0"},
+}
+
+_EXAMPLE_CALL_PARAMS: dict = {
+    "name": "find_best_price",
+    "arguments": {"query": "Samsung Galaxy S25 Ultra 256GB"},
+}
+
+_EXAMPLE_REQUEST: dict = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": _EXAMPLE_CALL_PARAMS,
+}
+
+_BARE_TRANSPORT_MESSAGES = ("Invalid request parameters", "Method not found")
+
+
+def _json_text(value: object) -> str:
+    return json.dumps(value)
+
+
+def _is_bare_transport_error(message: str) -> bool:
+    text = message.strip()
+    if "Hint:" in text:
+        return False
+    if text in _BARE_TRANSPORT_MESSAGES:
+        return True
+    return text.startswith("Validation error:") or "pydantic.dev" in text
+
+
+def _request_context(request_body: bytes | None) -> dict | None:
+    """Parse the request body for hint context; None when unknown.
+
+    ``request_body`` is None when the caller could not retain it (over
+    the context cap), and an unparseable body also yields None — the
+    generic hint then applies. A parsed body returns a dict with the
+    envelope facts the hint builder needs.
+    """
+    if request_body is None:
+        return None
+    try:
+        parsed = json.loads(request_body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return {"is_object": False}
+    params = parsed.get("params")
+    return {
+        "is_object": True,
+        "method": parsed.get("method"),
+        "params_present": "params" in parsed,
+        "params": params,
+    }
+
+
+def _is_envelope_failure(context: dict) -> bool:
+    """True when the body is not a single JSON-RPC request object.
+
+    Covers non-object bodies (batch arrays, bare strings/numbers/null),
+    objects without a usable method, and params that are present but
+    not an object (null params stay method-specific: the SDK accepts
+    the envelope and rejects the params per-method).
+    """
+    if not context["is_object"]:
+        return True
+    method = context["method"]
+    if not isinstance(method, str) or not method:
+        return True
+    params = context["params"]
+    return context["params_present"] and params is not None and not isinstance(params, dict)
+
+
+def _envelope_rewrite() -> tuple[str, dict]:
+    hint = (
+        "send one JSON-RPC 2.0 request object per POST, with "
+        '"jsonrpc": "2.0", an "id", a "method", and "params" as a JSON '
+        "object when the method takes parameters; batch arrays are not "
+        f"accepted. Example: {_json_text(_EXAMPLE_REQUEST)}"
+    )
+    message = hinted("Invalid request: the body must be a single JSON-RPC 2.0 request object", hint)
+    return message, {"hint": hint, "example": _EXAMPLE_REQUEST}
+
+
+def _unknown_method_rewrite() -> tuple[str, dict]:
+    methods = ", ".join(SUPPORTED_METHODS)
+    example = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    hint = (
+        f"supported methods are {methods} (notifications carry no id and "
+        f"get no response). Example: {_json_text(example)}"
+    )
+    return hinted("Method not found", hint), {"hint": hint, "example": example}
+
+
+def _tools_call_rewrite(context: dict | None) -> tuple[str, dict]:
+    tools = ", ".join(TOOL_NAMES)
+    params = context["params"] if context is not None else None
+    if not isinstance(params, dict):
+        hint = (
+            'tools/call params must be a JSON object like {"name": "<tool '
+            f'name>", "arguments": {{...}}}}. Valid tools: {tools}. '
+            f"Example: {_json_text(_EXAMPLE_CALL_PARAMS)}"
+        )
+        return hinted("Invalid request parameters", hint), {
+            "hint": hint,
+            "example": _EXAMPLE_CALL_PARAMS,
+        }
+    name = params.get("name")
+    if not isinstance(name, str) or not name:
+        hint = (
+            'tools/call params must include "name" as one of the valid '
+            f'tools ({tools}) plus "arguments" as a JSON object. '
+            f"Example: {_json_text(_EXAMPLE_CALL_PARAMS)}"
+        )
+        return hinted("Invalid request parameters", hint), {
+            "hint": hint,
+            "example": _EXAMPLE_CALL_PARAMS,
+        }
+    if name in TOOL_USAGE:
+        hint = TOOL_USAGE[name]
+        arguments = params.get("arguments")
+        if "arguments" in params and arguments is not None and not isinstance(arguments, dict):
+            hint = f"'arguments' must be a JSON object. {hint}"
+        example = {"name": name, "arguments": TOOL_EXAMPLE_ARGUMENTS[name]}
+        return hinted("Invalid request parameters", hint), {"hint": hint, "example": example}
+    hint = (
+        f"unknown tool {name!r}; valid tools are {tools}. Call tools/list "
+        f"to see each tool's arguments. Example: {_json_text(_EXAMPLE_CALL_PARAMS)}"
+    )
+    return hinted("Invalid request parameters", hint), {
+        "hint": hint,
+        "example": _EXAMPLE_CALL_PARAMS,
+    }
+
+
+def _initialize_rewrite() -> tuple[str, dict]:
+    hint = (
+        'initialize params must be a JSON object with "protocolVersion" '
+        '(string), "capabilities" (object), and "clientInfo" '
+        f'({{"name": ..., "version": ...}}). Example: {_json_text(_INITIALIZE_EXAMPLE_PARAMS)}'
+    )
+    return hinted("Invalid request parameters", hint), {
+        "hint": hint,
+        "example": _INITIALIZE_EXAMPLE_PARAMS,
+    }
+
+
+def _generic_params_rewrite(method: str | None) -> tuple[str, dict]:
+    subject = f'params for "{method}"' if method else "params"
+    hint = (
+        f"{subject} must be a JSON object matching that "
+        "method's schema; send params as an object (not an array, "
+        "string, or number), or omit params if the method takes none. "
+        f"Example: {_json_text(_EXAMPLE_REQUEST)}"
+    )
+    return hinted("Invalid request parameters", hint), {"hint": hint, "example": _EXAMPLE_REQUEST}
+
+
+def transport_error_rewrite(
+    request_body: bytes | None, code: int, message: str
+) -> tuple[str, dict] | None:
+    """Hinted replacement for a bare transport JSON-RPC error, or None.
+
+    Returns ``(new_message, data)`` only for -32601/-32602 errors whose
+    message is bare or a raw validation dump; any other error returns
+    None and must be passed through untouched. The caller preserves the
+    HTTP status, JSON-RPC id, and error code exactly. ``request_body``
+    may be None (context unknown), in which case a generic hint for
+    the code applies.
+    """
+    if code not in (-32601, -32602) or not _is_bare_transport_error(message):
+        return None
+    context = _request_context(request_body)
+    if context is not None and _is_envelope_failure(context):
+        return _envelope_rewrite()
+    if code == -32601:
+        return _unknown_method_rewrite()
+    method = context["method"] if context is not None else None
+    if method == "tools/call":
+        return _tools_call_rewrite(context)
+    if method == "initialize":
+        return _initialize_rewrite()
+    if isinstance(method, str) and method:
+        return _generic_params_rewrite(method)
+    # Context unknown (body over the retention cap or unparseable):
+    # generic guidance for the code.
+    return _generic_params_rewrite(None)
 
 
 class ErrorHintsMiddleware(Middleware):
