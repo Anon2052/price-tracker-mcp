@@ -331,7 +331,11 @@ def _mcp_sse_result(resp):
     import json
 
     assert resp.status_code == 200, resp.text
+    if "application/json" in resp.headers["content-type"]:
+        return resp.json()
     assert "text/event-stream" in resp.headers["content-type"]
+    if "application/json" in resp.headers["content-type"]:
+        return resp.json()
     for line in resp.text.splitlines():
         if line.startswith("data: "):
             return json.loads(line[len("data: ") :])
