@@ -3,7 +3,7 @@ services:
     name: price-tracker-mcp
     runtime: image
     image:
-      url: docker.io/ioconnex/price-tracker-mcp:20261209a
+      url: docker.io/ioconnex/price-tracker-mcp:20261209b
     healthCheckPath: /health
     plan: starter
     autoDeploy: true
