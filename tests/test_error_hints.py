@@ -155,3 +155,274 @@ def test_tool_descriptions_document_errors(client):
     for tool in tools.values():
         assert "Errors:" in tool["description"]
         assert "Example:" in tool["description"]
+
+
+# --- Transport-level JSON-RPC errors (below FastMCP) ----------------------
+# Live probing (2026-12-09) showed the MCP SDK rejects these shapes
+# before ErrorHintsMiddleware runs: bare -32602 "Invalid request
+# parameters", bare -32601 "Method not found", and raw validation
+# dumps for malformed envelopes. _McpEnvelopeMiddleware rewrites
+# exactly those shapes with a Hint: + example, preserving HTTP status,
+# JSON-RPC id, and error code.
+
+
+def _transport_error(r, *, status: int, code: int, req_id) -> dict:
+    assert r.status_code == status, r.text
+    assert r.headers["content-type"].startswith("application/json")
+    body = r.json()
+    assert body["jsonrpc"] == "2.0"
+    assert body["id"] == req_id
+    error = body["error"]
+    assert error["code"] == code
+    message = error["message"]
+    assert "Hint:" in message
+    assert "pydantic.dev" not in message
+    assert "pydantic.dev" not in r.text
+    data = error["data"]
+    assert isinstance(data, dict)
+    assert data["hint"] in message
+    assert "example" in data
+    return body
+
+
+def _post(client, payload, path: str = "/mcp"):
+    return client.post(path, json=payload, headers=HEADERS)
+
+
+@pytest.mark.parametrize("arguments", [[], "oops", 5])
+def test_transport_non_object_arguments_hinted_with_tool_example(client, arguments):
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "find_best_price", "arguments": arguments},
+        },
+    )
+    body = _transport_error(r, status=200, code=-32602, req_id=7)
+    message = body["error"]["message"]
+    assert message.startswith("Invalid request parameters. Hint:")
+    assert "'arguments' must be a JSON object" in message
+    assert "Example:" in message
+    assert "Samsung Galaxy" in message
+    assert body["error"]["data"]["example"] == {
+        "name": "find_best_price",
+        "arguments": {"query": "Samsung Galaxy S25 Ultra 256GB", "condition": "new"},
+    }
+
+
+def test_transport_non_object_arguments_uses_named_tool_usage(client):
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "make_affiliate_link", "arguments": []},
+        },
+    )
+    body = _transport_error(r, status=200, code=-32602, req_id=7)
+    assert "mytag-20" in body["error"]["message"]
+    assert body["error"]["data"]["example"]["name"] == "make_affiliate_link"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"arguments": {}}, {"name": None, "arguments": {}}, {"name": 123, "arguments": {}}],
+)
+def test_transport_missing_or_invalid_tool_name_lists_tools(client, params):
+    r = _post(client, {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params})
+    body = _transport_error(r, status=200, code=-32602, req_id=7)
+    message = body["error"]["message"]
+    for name in ("check_price", "find_best_price", "make_affiliate_link"):
+        assert name in message
+    assert "Example:" in message
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call"},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": None},
+    ],
+)
+def test_transport_missing_params_shows_params_shape(client, payload):
+    body = _transport_error(_post(client, payload), status=200, code=-32602, req_id=8)
+    message = body["error"]["message"]
+    assert '"name"' in message and '"arguments"' in message
+    assert "Example:" in message
+
+
+def test_transport_array_params_is_envelope_error(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": []})
+    body = _transport_error(r, status=400, code=-32602, req_id=None)
+    message = body["error"]["message"]
+    assert message.startswith(
+        "Invalid request: the body must be a single JSON-RPC 2.0 request object. Hint:"
+    )
+    assert "batch arrays are not accepted" in message
+    assert body["error"]["data"]["example"]["method"] == "tools/call"
+
+
+def test_transport_batch_body_is_envelope_error(client):
+    r = _post(
+        client,
+        [
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 11, "method": "foo/bar"},
+        ],
+    )
+    body = _transport_error(r, status=400, code=-32602, req_id=None)
+    assert "batch arrays are not accepted" in body["error"]["message"]
+
+
+@pytest.mark.parametrize("content", [b'"hello"', b"null", b"123"])
+def test_transport_non_object_body_is_envelope_error(client, content):
+    r = client.post(
+        "/mcp", content=content, headers={**HEADERS, "Content-Type": "application/json"}
+    )
+    body = _transport_error(r, status=400, code=-32602, req_id=None)
+    assert body["error"]["message"].startswith("Invalid request: the body must be a single")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    ],
+)
+def test_transport_initialize_without_params_hinted(client, payload):
+    body = _transport_error(_post(client, payload), status=200, code=-32602, req_id=1)
+    message = body["error"]["message"]
+    assert "protocolVersion" in message
+    assert "capabilities" in message
+    assert "clientInfo" in message
+    assert "Example:" in message
+    example = body["error"]["data"]["example"]
+    assert example["clientInfo"] == {"name": "my-client", "version": "1.0.0"}
+    # The example params are copy-paste valid against this server.
+    r = _post(client, {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": example})
+    assert r.status_code == 200
+    assert "result" in r.json()
+
+
+def test_transport_unknown_method_lists_supported_methods(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 9, "method": "bogus/method"})
+    body = _transport_error(r, status=200, code=-32601, req_id=9)
+    message = body["error"]["message"]
+    assert message.startswith("Method not found. Hint:")
+    for method in ("initialize", "tools/list", "tools/call", "resources/read", "prompts/get"):
+        assert method in message
+    assert "Example:" in message
+
+
+def test_transport_other_method_bad_params_generic_hint(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {}})
+    body = _transport_error(r, status=200, code=-32602, req_id=4)
+    assert "resources/read" in body["error"]["message"]
+    assert "Example:" in body["error"]["message"]
+
+
+def test_transport_hint_applies_on_per_tool_mount(client):
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "check_price", "arguments": []},
+        },
+        path="/paid/mcp/check_price",
+    )
+    body = _transport_error(r, status=200, code=-32602, req_id=7)
+    assert "Example:" in body["error"]["message"]
+    assert body["error"]["data"]["example"] == {
+        "name": "check_price",
+        "arguments": {"url": "https://www.example-store.com/product/123"},
+    }
+
+
+def test_transport_rewrite_leaves_success_and_tool_errors_untouched(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert r.status_code == 200
+    body = r.json()
+    assert "error" not in body
+    assert "tools" in body["result"]
+    # Tool isError results keep their existing hinted shape (no
+    # JSON-RPC error object is added).
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "find_best_price", "arguments": {}},
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert "error" not in body
+    assert body["result"]["isError"] is True
+    assert "Hint:" in body["result"]["content"][0]["text"]
+
+
+def test_transport_rewrite_leaves_parse_errors_and_notifications_untouched(client):
+    r = client.post(
+        "/mcp",
+        content=b"this is not json{{{",
+        headers={**HEADERS, "Content-Type": "application/json"},
+    )
+    assert r.status_code == 400
+    body = r.json()
+    assert body["error"]["code"] == -32700
+    assert body["error"]["message"].startswith("Parse error")
+    assert "data" not in body["error"]
+    r = _post(client, {"jsonrpc": "2.0", "method": "foo/bar"})
+    assert r.status_code == 202
+
+
+def test_transport_rewrite_never_touches_payment_responses():
+    """402 / PAYMENT-REQUIRED responses pass through byte-identical."""
+    import asyncio
+    import json as _json
+
+    from price_tracker.rest_app import _McpEnvelopeMiddleware
+
+    challenge = _json.dumps(
+        {"error": {"code": -32602, "message": "Invalid request parameters"}}
+    ).encode()
+
+    async def downstream(scope, receive, send):
+        await receive()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 402,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(challenge)).encode()),
+                    (b"payment-required", b"dGVzdA=="),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": challenge})
+
+    sent: list[dict] = []
+
+    async def receive():
+        return {
+            "type": "http.request",
+            "body": b'{"jsonrpc":"2.0","id":7,"method":"tools/call",'
+            b'"params":{"name":"find_best_price","arguments":[]}}',
+        }
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": []}
+    asyncio.run(_McpEnvelopeMiddleware(downstream)(scope, receive, send))
+    assert sent[0]["status"] == 402
+    assert (b"payment-required", b"dGVzdA==") in sent[0]["headers"]
+    assert sent[1]["body"] == challenge

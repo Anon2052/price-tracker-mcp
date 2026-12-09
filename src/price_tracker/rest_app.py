@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import ipaddress
+import json
 import logging
 import os
 import threading
@@ -33,6 +34,7 @@ from .affiliate import AffiliateError
 from .bestprice import BestPriceError
 from .billing import router as billing_router
 from .billing import stripe_effective_enabled
+from .errors import transport_error_rewrite
 from .legal_docs import LANDING_PAGE, PRIVACY_POLICY, REFUND_POLICY, SUPPORT_PAGE, TERMS_OF_SERVICE
 from .mcp_server import TOOL_SERVERS, mcp
 from .price import PriceError
@@ -274,12 +276,63 @@ _MCP_PLAINTEXT_ERROR_MESSAGES = {
 }
 
 
+# Transport-level JSON-RPC errors from the MCP SDK below FastMCP
+# (MCPize Error Hints rescan 2026-12-09: tool errors hinted, transport
+# errors bare). POST request bodies are tee'd up to the context cap so
+# a bare -32601/-32602 response can be rewritten with a hint built
+# from the request that triggered it; JSON responses are buffered up
+# to the response cap for the same check. Past either cap the traffic
+# streams untouched (an over-cap request simply yields the generic
+# hint). 402/payment responses, successes, tool isError results,
+# -32700 parse errors, and 202 notifications are never rewritten.
+_MCP_REQUEST_CONTEXT_CAP = 256 * 1024
+_MCP_RESPONSE_BUFFER_CAP = 512 * 1024
+
+
+def _hinted_transport_body(body: bytes, request_body: bytes | None) -> bytes | None:
+    """Rewrite a bare transport JSON-RPC error body, or None to keep it.
+
+    Only JSON-RPC error objects with code -32601/-32602 qualify, and
+    only when ``transport_error_rewrite`` recognizes the bare shape;
+    the HTTP status, JSON-RPC id, and error code are preserved by the
+    caller / payload copy respectively.
+    """
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if code not in (-32601, -32602) or not isinstance(message, str):
+        return None
+    rewrite = transport_error_rewrite(request_body, code, message)
+    if rewrite is None:
+        return None
+    new_message, data = rewrite
+    new_error = dict(error)
+    new_error["message"] = new_message
+    new_error["data"] = data
+    new_payload = dict(payload)
+    new_payload["error"] = new_error
+    return json.dumps(new_payload, separators=(",", ":")).encode()
+
+
 class _McpEnvelopeMiddleware:
     """Rewrite plain-text transport errors on the MCP surface as envelopes.
 
     Successful and JSON-RPC responses pass through untouched (streaming
     included); only small text/plain error bodies for the statuses above
-    are buffered and replaced with a JSON-RPC 2.0 error envelope.
+    are buffered and replaced with a JSON-RPC 2.0 error envelope. POST
+    JSON responses are additionally buffered (bounded) so bare
+    transport-level -32601/-32602 errors from the MCP SDK can be
+    rewritten with an actionable hint (see ``_hinted_transport_body``);
+    anything that does not match that narrow shape is replayed
+    byte-identical.
     """
 
     def __init__(self, app) -> None:  # noqa: ANN001, ANN204
@@ -289,12 +342,43 @@ class _McpEnvelopeMiddleware:
         if scope.get("type") != "http":
             await self._app(scope, receive, send)
             return
+        is_post = scope.get("method") == "POST"
+        # Tee the request body for hint context: chunks are retained up
+        # to the cap and every message is replayed downstream unchanged.
+        # Over the cap the context is dropped (generic hint applies).
+        request_chunks: list[bytes] = []
+        request_size = 0
+        request_overflow = False
+
+        async def _receive():  # noqa: ANN202
+            nonlocal request_size, request_overflow
+            message = await receive()
+            if is_post and message["type"] == "http.request" and not request_overflow:
+                chunk = message.get("body", b"")
+                if request_size + len(chunk) > _MCP_REQUEST_CONTEXT_CAP:
+                    request_overflow = True
+                    request_chunks.clear()
+                else:
+                    request_chunks.append(chunk)
+                    request_size += len(chunk)
+            return message
+
         start: dict = {}
         chunks: list[bytes] = []
-        buffering = False
+        # mode: "passthrough" (start already sent), "plaintext" (buffer
+        # for the envelope rewrite), "json" (buffer for the hint check).
+        mode = "passthrough"
+        json_messages: list[dict] = []
+        json_size = 0
+
+        async def _flush_json() -> None:
+            await send(start)
+            for buffered in json_messages:
+                await send(buffered)
+            json_messages.clear()
 
         async def _send(message):  # noqa: ANN001, ANN202
-            nonlocal buffering
+            nonlocal mode, json_size
             if message["type"] == "http.response.start":
                 headers = {
                     k.decode("latin-1").lower(): v.decode("latin-1")
@@ -304,12 +388,22 @@ class _McpEnvelopeMiddleware:
                 if message["status"] in _MCP_PLAINTEXT_ERROR_CODES and not ctype.startswith(
                     "application/json"
                 ):
-                    buffering = True
+                    mode = "plaintext"
+                    start.update(message)
+                    return
+                if (
+                    is_post
+                    and message["status"] != 402
+                    and message["status"] != 202
+                    and "payment-required" not in headers
+                    and ctype.startswith("application/json")
+                ):
+                    mode = "json"
                     start.update(message)
                     return
                 await send(message)
                 return
-            if buffering and message["type"] == "http.response.body":
+            if mode == "plaintext" and message["type"] == "http.response.body":
                 chunks.append(message.get("body", b""))
                 if message.get("more_body"):
                     return
@@ -327,11 +421,47 @@ class _McpEnvelopeMiddleware:
                     name = k.decode("latin-1").lower()
                     if name not in ("content-type", "content-length"):
                         resp.headers[name] = v.decode("latin-1")
-                await resp(scope, receive, send)
+                await resp(scope, _receive, send)
                 return
+            if mode == "json" and message["type"] == "http.response.body":
+                json_size += len(message.get("body", b""))
+                if json_size > _MCP_RESPONSE_BUFFER_CAP:
+                    # Over the cap: flush what was buffered and stream
+                    # the rest untouched.
+                    mode = "passthrough"
+                    await _flush_json()
+                    await send(message)
+                    return
+                json_messages.append(message)
+                if message.get("more_body"):
+                    return
+                mode = "passthrough"
+                body = b"".join(m.get("body", b"") for m in json_messages)
+                request_body = None if request_overflow else b"".join(request_chunks)
+                rewritten = _hinted_transport_body(body, request_body)
+                if rewritten is None:
+                    await _flush_json()
+                    return
+                json_messages.clear()
+                # Preserve the status and every header except the body
+                # length, which now describes the rewritten body.
+                new_start = dict(start)
+                new_start["headers"] = [
+                    (k, v)
+                    for k, v in start.get("headers", [])
+                    if k.decode("latin-1").lower() != "content-length"
+                ] + [(b"content-length", str(len(rewritten)).encode())]
+                await send(new_start)
+                await send({"type": "http.response.body", "body": rewritten})
+                return
+            if mode == "json":
+                # Trailers or other late messages: flush first so the
+                # response start always precedes them.
+                mode = "passthrough"
+                await _flush_json()
             await send(message)
 
-        await self._app(scope, receive, _send)
+        await self._app(scope, _receive, _send)
 
 
 class _BareMcpAsgi:
