@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from . import broker as _broker
+from .errors import hinted
 
 HIGH_CONFIDENCE = 0.85  # minimum match_confidence for a best_offer verdict
 MIN_RANK_CONFIDENCE = 0.5  # minimum confidence to enter the winner pool
@@ -300,7 +301,13 @@ def identity_from_query(query: str) -> Identity:
 def identity_from_upc(upc: str) -> Identity:
     normalized = normalize_upc(upc)
     if normalized is None:
-        raise BestPriceError(f"invalid UPC/GTIN/EAN: {upc!r}")
+        raise BestPriceError(
+            hinted(
+                f"invalid UPC/GTIN/EAN: {upc!r}",
+                "pass 8, 12, 13, or 14 digits (spaces and dashes are "
+                "ignored), or identify the product by query or url instead",
+            )
+        )
     return Identity(kind="upc", upc=normalized)
 
 
@@ -464,11 +471,20 @@ def find_best_price(
     condition = (condition or "new").strip().lower()
     if condition not in CONDITION_BUCKETS:
         raise BestPriceError(
-            f"condition must be one of {sorted(CONDITION_BUCKETS)}, got {condition!r}"
+            hinted(
+                f"condition must be one of {sorted(CONDITION_BUCKETS)}, got {condition!r}",
+                "pass condition as 'new' (default), 'used', 'refurbished', or 'any'",
+            )
         )
     path = (path or "direct").strip().lower()
     if path not in _broker.PATHS:
-        raise BestPriceError(f"path must be one of {list(_broker.PATHS)}, got {path!r}")
+        raise BestPriceError(
+            hinted(
+                f"path must be one of {list(_broker.PATHS)}, got {path!r}",
+                "pass path as 'direct' (default, plain retailer links) or "
+                "'broker' (winning link affiliate-tagged when enrolled)",
+            )
+        )
     country = (country or "US").strip().upper() or "US"
     max_results = max(1, min(int(max_results or 10), 50))
 
@@ -480,21 +496,44 @@ def find_best_price(
     identity: Identity | None = None
     tier_b_offer: Offer | None = None
     direct = next((s for s in sources if isinstance(s, DirectStoreSource)), None)
+    if upc and not normalize_upc(upc) and not url and not query:
+        # A lone invalid UPC deserves the precise error, not the
+        # generic "provide one of" below.
+        identity = identity_from_upc(upc)  # raises with the UPC hint
     if upc and normalize_upc(upc):
         identity = identity_from_upc(upc)
         if url and direct is not None:
             tier_b_offer = direct.fetch_offer(url)  # scored against the UPC
     elif url:
         if direct is None:
-            raise BestPriceError("URL input requires the Tier B direct-store source")
-        identity, tier_b_offer = direct.resolve_identity(url)
+            raise BestPriceError(
+                hinted(
+                    "URL input requires the Tier B direct-store source",
+                    "this deployment cannot read product identity from a "
+                    "URL; retry with a product query or UPC instead",
+                )
+            )
+        try:
+            identity, tier_b_offer = direct.resolve_identity(url)
+        except ValueError as exc:
+            # resolve_identity surfaces page-read failures as ValueError;
+            # normalize to BestPriceError so MCP/REST callers get the
+            # hinted message without a generic error prefix.
+            raise BestPriceError(str(exc)) from exc
         if query:
             identity.brand = identity.brand or _extract_brand(query)
             identity.mpn = identity.mpn or _extract_mpn(query)
     elif query:
         identity = identity_from_query(query)
     if identity is None:
-        raise BestPriceError("provide one of: query, url, or upc")
+        raise BestPriceError(
+            hinted(
+                "provide one of: query, url, or upc",
+                "identify the product with exactly one primary input, e.g. "
+                '{"query": "Samsung Galaxy S25 Ultra 256GB"} or '
+                '{"upc": "887276123456"}',
+            )
+        )
 
     cache_key = "|".join([identity.cache_key(), condition, country, str(max_results)])
     cached = cache.get(cache_key)

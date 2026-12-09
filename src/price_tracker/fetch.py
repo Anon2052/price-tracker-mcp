@@ -35,6 +35,8 @@ from typing import NamedTuple
 import httpcore
 import httpx
 
+from .errors import hinted
+
 MAX_URL_BYTES = 5 * 1024 * 1024  # 5 MB cap on fetched pages
 MAX_REDIRECT_HOPS = 5  # H-1: manual redirect walk, validated per hop
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -110,16 +112,36 @@ def _validate_url(url: str) -> tuple[urllib.parse.ParseResult, str]:
     try:
         parts = urllib.parse.urlparse(url)
     except ValueError as exc:
-        raise FetchError(f"URL: malformed ({exc})") from exc
+        raise FetchError(
+            hinted(
+                f"URL: malformed ({exc})",
+                "pass a complete http(s) URL with a hostname, e.g. https://example.com/page",
+            )
+        ) from exc
     if parts.scheme not in ("http", "https"):
-        raise FetchError("URL: only http(s) URLs are allowed")
+        raise FetchError(
+            hinted(
+                "URL: only http(s) URLs are allowed",
+                "use an http:// or https:// URL, e.g. https://example.com/page",
+            )
+        )
     host = parts.hostname or ""
     if not host:
-        raise FetchError("URL: missing hostname")
+        raise FetchError(
+            hinted(
+                "URL: missing hostname",
+                "include the host in the URL, e.g. https://example.com/page",
+            )
+        )
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     except socket.gaierror as exc:
-        raise FetchError(f"URL: cannot resolve host '{host}' ({exc})") from exc
+        raise FetchError(
+            hinted(
+                f"URL: cannot resolve host '{host}' ({exc})",
+                "check the hostname spelling; the host must resolve in public DNS",
+            )
+        ) from exc
     pinned: str | None = None
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
@@ -127,11 +149,22 @@ def _validate_url(url: str) -> tuple[urllib.parse.ParseResult, str]:
         # reserved, unspecified — AND carrier-grade NAT (100.64.0.0/10),
         # which the individual is_* flags miss on some Python builds.
         if not ip.is_global:
-            raise FetchError(f"URL: host '{host}' resolves to a non-public IP ({ip})")
+            raise FetchError(
+                hinted(
+                    f"URL: host '{host}' resolves to a non-public IP ({ip})",
+                    "only public internet hosts can be fetched; private, "
+                    "loopback, and link-local addresses are rejected",
+                )
+            )
         if pinned is None:
             pinned = info[4][0]
     if pinned is None:
-        raise FetchError(f"URL: host '{host}' did not resolve to any address")
+        raise FetchError(
+            hinted(
+                f"URL: host '{host}' did not resolve to any address",
+                "check the hostname spelling; the host must resolve in public DNS",
+            )
+        )
     return parts, pinned
 
 
@@ -188,7 +221,13 @@ def _read_capped(resp: httpx.Response, max_bytes: int, deadline: float) -> bytes
     if declared is not None:
         try:
             if int(declared) > max_bytes:
-                raise FetchError(f"URL: content-length {declared} exceeds {max_bytes} byte limit")
+                raise FetchError(
+                    hinted(
+                        f"URL: content-length {declared} exceeds {max_bytes} byte limit",
+                        "the page is larger than the fetch limit; try the "
+                        "product page URL directly",
+                    )
+                )
         except ValueError:
             pass  # malformed header; the streaming cap below still applies
     chunks: list[bytes] = []
@@ -198,9 +237,20 @@ def _read_capped(resp: httpx.Response, max_bytes: int, deadline: float) -> bytes
     for chunk in resp.iter_bytes(chunk_size=65536):
         total += len(chunk)
         if total > max_bytes:
-            raise FetchError(f"URL: response body exceeds {max_bytes} byte limit")
+            raise FetchError(
+                hinted(
+                    f"URL: response body exceeds {max_bytes} byte limit",
+                    "the page is larger than the fetch limit; try the product page URL directly",
+                )
+            )
         if time.monotonic() > deadline:
-            raise FetchError("URL: fetch timed out")
+            raise FetchError(
+                hinted(
+                    "URL: fetch timed out",
+                    "the host did not respond in time; retry, or try "
+                    "find_best_price with the product name instead",
+                )
+            )
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -226,7 +276,13 @@ def _fetch_guarded(url: str, timeout: int = 20) -> _FetchResult:
                     if resp.status_code in _REDIRECT_STATUSES:
                         location = resp.headers.get("location")
                         if not location:
-                            raise FetchError("URL: redirect without Location header")
+                            raise FetchError(
+                                hinted(
+                                    "URL: redirect without Location header",
+                                    "the host returned a redirect with no target; "
+                                    "try the final URL directly",
+                                )
+                            )
                         # Next hop is validated at the top of the loop.
                         current = urllib.parse.urljoin(current, location)
                         continue
@@ -243,8 +299,18 @@ def _fetch_guarded(url: str, timeout: int = 20) -> _FetchResult:
                         resp.encoding,
                     )
         except httpx.HTTPError as exc:
-            raise FetchError(f"URL: fetch failed ({exc})") from exc
-    raise FetchError(f"URL: too many redirects (>{MAX_REDIRECT_HOPS} hops)")
+            raise FetchError(
+                hinted(
+                    f"URL: fetch failed ({exc})",
+                    "the request could not be completed; verify the URL is reachable and retry",
+                )
+            ) from exc
+    raise FetchError(
+        hinted(
+            f"URL: too many redirects (>{MAX_REDIRECT_HOPS} hops)",
+            "the URL redirects too many times; pass the final destination URL",
+        )
+    )
 
 
 def fetch_html(url: str, timeout: int = 20) -> str:
@@ -252,13 +318,30 @@ def fetch_html(url: str, timeout: int = 20) -> str:
     result = _fetch_guarded(url, timeout)
     content_type = result.headers.get("content-type", "")
     if "html" not in content_type and "text" not in content_type:
-        raise FetchError(f"URL: unsupported content type '{content_type}'")
+        raise FetchError(
+            hinted(
+                f"URL: unsupported content type '{content_type}'",
+                "only HTML product pages can be read; pass the product "
+                "page URL, not a binary or download URL",
+            )
+        )
     if result.status_code >= 400:
-        raise FetchError(f"URL: HTTP {result.status_code} for {url}")
+        raise FetchError(
+            hinted(
+                f"URL: HTTP {result.status_code} for {url}",
+                "the host returned an error status; verify the product "
+                "URL exists and is publicly accessible without a login",
+            )
+        )
     try:
         return result.body.decode(result.encoding or "utf-8", errors="replace")
     except (LookupError, UnicodeDecodeError) as exc:
-        raise FetchError(f"URL: undecodable response ({exc})") from exc
+        raise FetchError(
+            hinted(
+                f"URL: undecodable response ({exc})",
+                "the page encoding could not be decoded; try another product URL",
+            )
+        ) from exc
 
 
 def fetch_url(url: str, timeout: int = 20) -> str:
@@ -267,5 +350,11 @@ def fetch_url(url: str, timeout: int = 20) -> str:
     extractor.feed(fetch_html(url, timeout=timeout))
     text = extractor.text()
     if not text:
-        raise FetchError("URL: no extractable text found")
+        raise FetchError(
+            hinted(
+                "URL: no extractable text found",
+                "the page returned no readable text (script-only or empty "
+                "pages); try the product page URL directly",
+            )
+        )
     return text
