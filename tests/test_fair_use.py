@@ -321,8 +321,11 @@ def test_cap_covers_mcp_tools_call(subscriber_client):
         assert r.status_code != 429  # served or tool-level error, not capped
     sixth = subscriber_client.post("/mcp", json=body, headers=headers)
     assert sixth.status_code == 429
-    assert sixth.json()["error"] == "subscriber_monthly_cap_exceeded"
-    assert sixth.json()["credits_used"] == 4.0
+    # /mcp errors speak JSON-RPC (MCPize fix 2026-12-08); the REST
+    # fields ride in error.data.
+    err = sixth.json()["error"]
+    assert err["data"]["error"] == "subscriber_monthly_cap_exceeded"
+    assert err["data"]["credits_used"] == 4.0
 
 
 def test_x402_payers_not_capped(monkeypatch, tmp_path):
