@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from bs4 import BeautifulSoup
 
+from .errors import hinted
 from .fetch import FetchError, fetch_html
 
 CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR"}
@@ -183,7 +184,14 @@ def extract_price(html: str) -> PriceInfo:
         info = method(soup)
         if info is not None:
             return info
-    raise PriceError("no price found on page (tried Open Graph, JSON-LD, selectors)")
+    raise PriceError(
+        hinted(
+            "no price found on page (tried Open Graph, JSON-LD, selectors)",
+            "pass the URL of a single product page that lists its price "
+            "in the page HTML; for cross-store comparison use "
+            "find_best_price with the product name or UPC",
+        )
+    )
 
 
 def check_price(url: str, timeout: int = 20) -> PriceInfo:

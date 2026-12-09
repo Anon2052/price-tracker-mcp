@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from typing import Annotated, Literal
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from . import SERVER_VERSION
 from . import affiliate as _affiliate
 from . import bestprice as _bestprice
 from . import price as _price
+from .errors import ErrorHintsMiddleware
 from .skills import (
     SKILL_MD,
     SKILL_MIME,
@@ -31,9 +35,12 @@ mcp = FastMCP(
         "named only on a high-confidence match with a known delivered total. "
         "make_affiliate_link: product URL + tag -> URL with affiliate tracking applied. "
         "Private/loopback hosts are rejected. "
+        "Tool errors return isError results whose text names the problem "
+        "and carries a Hint: with the valid call shape and an example. "
         f"Skill: {SKILL_URI} (usage instructions for these tools; "
         "SEP-2640: enumerate via skills/list, fetch one via skills/get)."
     ),
+    middleware=[ErrorHintsMiddleware(("check_price", "find_best_price", "make_affiliate_link"))],
 )
 
 
@@ -44,7 +51,16 @@ mcp = FastMCP(
         read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=True
     ),
 )
-def check_price(url: str) -> dict:
+def check_price(
+    url: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=4096,
+            examples=["https://www.example-store.com/product/123"],
+        ),
+    ],
+) -> dict:
     """Check the current price of one specific product page.
 
     Use when you already have the URL of a single product page and want
@@ -53,10 +69,21 @@ def check_price(url: str) -> dict:
     product across stores (from a product name, a page URL, or a UPC),
     use find_best_price instead.
 
+    Example: {"url": "https://www.example-store.com/product/123"}
+
+    Errors: a non-http(s) URL, a non-public host, an HTTP error
+    status, or a page with no machine-readable price returns an
+    isError result naming the failure. Every error text carries a
+    Hint: with the valid call shape and the next step to try.
+
     Args:
-        url: The http(s) product page URL. Private/loopback hosts are rejected.
+        url: The http(s) product page URL (public host with a
+            hostname). Private/loopback hosts are rejected.
     """
-    return asdict(_price.check_price(url))
+    try:
+        return asdict(_price.check_price(url))
+    except _price.PriceError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -67,13 +94,37 @@ def check_price(url: str) -> dict:
     ),
 )
 def find_best_price(
-    query: str = "",
-    url: str = "",
-    upc: str = "",
-    condition: str = "new",
-    country: str = "US",
-    max_results: int = 10,
-    path: str = "direct",
+    query: Annotated[
+        str,
+        Field(max_length=500, examples=["Samsung Galaxy S25 Ultra 256GB"]),
+    ] = "",
+    url: Annotated[
+        str,
+        Field(
+            max_length=4096,
+            examples=["https://www.example-store.com/product/123"],
+        ),
+    ] = "",
+    upc: Annotated[
+        str,
+        Field(max_length=32, examples=["887276123456"]),
+    ] = "",
+    condition: Annotated[
+        Literal["new", "used", "refurbished", "any"],
+        Field(examples=["new"]),
+    ] = "new",
+    country: Annotated[
+        str,
+        Field(min_length=2, max_length=3, examples=["US"]),
+    ] = "US",
+    max_results: Annotated[
+        int,
+        Field(ge=1, le=50, examples=[10]),
+    ] = 10,
+    path: Annotated[
+        Literal["direct", "broker"],
+        Field(examples=["direct"]),
+    ] = "direct",
 ) -> dict:
     """Find the best price for one product across reputable stores.
 
@@ -83,6 +134,14 @@ def find_best_price(
     set only when the winner is a high-confidence product match with a known
     delivered total; otherwise ``verdict`` explains the abstention
     (``best_found_total_unverified`` or ``no_confident_match``).
+
+    Example: {"query": "Samsung Galaxy S25 Ultra 256GB", "condition": "new"}
+
+    Errors: providing none of query/url/upc, an invalid UPC (not 8,
+    12, 13, or 14 digits), an unknown condition or path value, or an
+    unreadable product URL returns an isError result naming the
+    failure. Every error text carries a Hint: with the valid values
+    and the next step to try.
 
     Args:
         query: Free-text product description.
@@ -110,7 +169,7 @@ def find_best_price(
             path=path,
         )
     except _bestprice.BestPriceError as exc:
-        raise ValueError(str(exc)) from exc
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -120,7 +179,24 @@ def find_best_price(
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     ),
 )
-def make_affiliate_link(url: str, tag: str, program: str = "amazon") -> str:
+def make_affiliate_link(
+    url: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=4096,
+            examples=["https://www.amazon.com/dp/B0EXAMPLE"],
+        ),
+    ],
+    tag: Annotated[
+        str,
+        Field(pattern=r"^[A-Za-z0-9_-]{1,64}$", examples=["mytag-20"]),
+    ],
+    program: Annotated[
+        str,
+        Field(min_length=1, max_length=64, examples=["amazon"]),
+    ] = "amazon",
+) -> str:
     """Build an affiliate tracking link for a product URL.
 
     Applies your affiliate tag to the URL so purchases made through the
@@ -128,12 +204,22 @@ def make_affiliate_link(url: str, tag: str, program: str = "amazon") -> str:
     It does not look up prices — use check_price for one page's price or
     find_best_price to compare prices across stores.
 
+    Example: {"url": "https://www.amazon.com/dp/B0EXAMPLE", "tag": "mytag-20"}
+
+    Errors: a non-http(s) URL, a tag outside 1-64 chars of
+    letters/digits/dash/underscore, or an unknown program value
+    returns an isError result naming the failure. Every error text
+    carries a Hint: with the valid call shape and an example.
+
     Args:
-        url: The http(s) product page URL.
+        url: The http(s) product page URL (with a hostname).
         tag: Your affiliate tag (letters/digits/dash/underscore, max 64 chars).
         program: 'amazon' (sets the tag parameter) or a custom query parameter name.
     """
-    return _affiliate.make_affiliate_link(url, tag, program=program)
+    try:
+        return _affiliate.make_affiliate_link(url, tag, program=program)
+    except _affiliate.AffiliateError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.resource(
@@ -171,8 +257,11 @@ def _single_tool_server(tool_name: str, title: str, annotations, fn) -> FastMCP:
         instructions=(
             f"Single-tool endpoint for the price-tracker-mcp {tool_name} tool. "
             "This server exposes exactly one tool; the full tool set lives "
-            "on the aggregate price-tracker-mcp server."
+            "on the aggregate price-tracker-mcp server. "
+            "Tool errors return isError results whose text names the "
+            "problem and carries a Hint: with the valid call shape."
         ),
+        middleware=[ErrorHintsMiddleware((tool_name,))],
     )
     srv.tool(name=tool_name, title=title, annotations=annotations)(fn)
     return srv
