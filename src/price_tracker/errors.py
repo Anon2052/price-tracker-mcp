@@ -22,6 +22,15 @@ deliver that here:
    envelopes): the ASGI envelope middleware in ``rest_app`` calls it
    to attach the same kind of hint, built from the request that
    triggered the error.
+5. Every tool error result also carries the same guidance as
+   machine-readable ``structuredContent`` (an ``error`` object with
+   code, message, hint, example, and per-argument problems), and
+   validation problems are phrased as plain corrective requirements
+   ("'max_results' must be an integer between 1 and 50. Valid
+   example: 10") instead of raw validator wording, so an agent can
+   fix its call from either the text or the structured form.
+   Transport errors for unknown prompts and missing resources are
+   hinted too.
 """
 
 from __future__ import annotations
@@ -31,11 +40,11 @@ from typing import TYPE_CHECKING
 
 from fastmcp.exceptions import NotFoundError, ToolError, ValidationError
 from fastmcp.server.middleware import Middleware
+from fastmcp.tools.base import ToolResult
+from mcp import types as mt
 
 if TYPE_CHECKING:
     from fastmcp.server.middleware import CallNext, MiddlewareContext
-    from fastmcp.tools.base import ToolResult
-    from mcp import types as mt
 
 # One-line "what a valid call looks like" per tool, used in error text.
 TOOL_USAGE: dict[str, str] = {
@@ -67,35 +76,130 @@ def hinted(message: str, hint: str) -> str:
     return f"{message}{sep}Hint: {hint}"
 
 
-def _describe_validation_error(err: dict) -> str:
+# Plain corrective requirement + a valid example value per argument,
+# used to phrase validation problems as fixable instructions instead
+# of raw validator wording.
+TOOL_PARAM_GUIDANCE: dict[str, dict[str, tuple[str, str]]] = {
+    "check_price": {
+        "url": (
+            "must be a public http(s) URL string of 1-4096 characters",
+            '"https://www.example-store.com/product/123"',
+        ),
+    },
+    "find_best_price": {
+        "query": (
+            "must be a string of at most 500 characters",
+            '"Samsung Galaxy S25 Ultra 256GB"',
+        ),
+        "url": (
+            "must be a public http(s) URL string of at most 4096 characters",
+            '"https://www.example-store.com/product/123"',
+        ),
+        "upc": (
+            "must be a string of at most 32 characters (UPC/GTIN/EAN digits)",
+            '"887276123456"',
+        ),
+        "condition": (
+            'must be one of: "new", "used", "refurbished", "any" (default "new")',
+            '"new"',
+        ),
+        "country": ('must be a 2-3 letter country code string (default "US")', '"US"'),
+        "max_results": ("must be an integer between 1 and 50 (default 10)", "10"),
+        "path": ('must be one of: "direct", "broker" (default "direct")', '"direct"'),
+    },
+    "make_affiliate_link": {
+        "url": (
+            "must be a public http(s) URL string of 1-4096 characters",
+            '"https://www.amazon.com/dp/B0EXAMPLE"',
+        ),
+        "tag": (
+            "must be 1-64 characters of letters, digits, dash, or underscore "
+            "(pattern ^[A-Za-z0-9_-]{1,64}$)",
+            '"mytag-20"',
+        ),
+        "program": ('must be a string of 1-64 characters (default "amazon")', '"amazon"'),
+    },
+}
+
+
+def _describe_validation_error(tool_name: str, err: dict) -> tuple[str, dict]:
+    """One validation problem as (plain-language text, structured form)."""
     loc = ".".join(str(part) for part in err.get("loc", ())) or "arguments"
     kind = err.get("type", "")
-    if kind in ("missing", "missing_argument"):
-        return f"argument '{loc}' is required but was not provided"
-    if kind == "unexpected_keyword_argument":
-        return f"argument '{loc}' is not accepted by this tool"
-    detail = err.get("msg", "invalid value")
+    guidance = TOOL_PARAM_GUIDANCE.get(tool_name, {}).get(loc)
     got = err.get("input")
     got_text = repr(got)
     if len(got_text) > 60:
         got_text = got_text[:57] + "..."
-    return f"argument '{loc}': {detail} (got {got_text})"
+    if kind in ("missing", "missing_argument"):
+        text = f"argument '{loc}' is required but was not provided"
+        if guidance:
+            text += f"; '{loc}' {guidance[0]}. Valid example: {guidance[1]}"
+        return text, {"argument": loc, "problem": "required argument was not provided"}
+    if kind == "unexpected_keyword_argument":
+        valid = ", ".join(TOOL_PARAM_GUIDANCE.get(tool_name, {})) or "none"
+        text = f"argument '{loc}' is not accepted by this tool; valid arguments are: {valid}"
+        return text, {"argument": loc, "problem": "argument is not accepted by this tool"}
+    if guidance:
+        text = f"argument '{loc}' {guidance[0]} (got {got_text}). Valid example: {guidance[1]}"
+        return text, {
+            "argument": loc,
+            "problem": f"'{loc}' {guidance[0]}",
+            "received": got_text,
+        }
+    detail = err.get("msg", "invalid value")
+    return f"argument '{loc}': {detail} (got {got_text})", {
+        "argument": loc,
+        "problem": detail,
+        "received": got_text,
+    }
+
+
+def _validation_problems(tool_name: str, error: ValidationError) -> tuple[list[str], list[dict]]:
+    cause = error.__cause__
+    errors = getattr(cause, "errors", None)
+    if callable(errors):
+        described = [_describe_validation_error(tool_name, err) for err in errors()]
+        if described:
+            return [text for text, _ in described], [form for _, form in described]
+    return [str(error)], []
 
 
 def validation_message(tool_name: str, error: ValidationError) -> str:
     """Render a FastMCP argument-validation failure with a usage hint."""
-    cause = error.__cause__
-    problems: list[str] = []
-    errors = getattr(cause, "errors", None)
-    if callable(errors):
-        problems = [_describe_validation_error(err) for err in errors()]
-    if not problems:
-        problems = [str(error)]
+    problems, _ = _validation_problems(tool_name, error)
     usage = TOOL_USAGE.get(tool_name, "")
     text = f"Invalid arguments for tool '{tool_name}': " + "; ".join(problems) + "."
     if usage:
         text = hinted(text, usage)
     return text
+
+
+def error_result(
+    tool_name: str,
+    code: str,
+    text: str,
+    hint: str,
+    problems: list[dict] | None = None,
+) -> ToolResult:
+    """A tool error result: hinted text plus the structured error form.
+
+    The structured form mirrors the text so an agent can act on either:
+    ``error.code`` classifies the failure, ``error.hint`` and
+    ``error.example`` give the fix, and ``error.problems`` (validation
+    failures only) lists each offending argument.
+    """
+    error: dict = {"code": code, "tool": tool_name, "message": text, "hint": hint}
+    example = TOOL_EXAMPLE_ARGUMENTS.get(tool_name)
+    if example is not None:
+        error["example"] = {"arguments": example}
+    if problems:
+        error["problems"] = problems
+    return ToolResult(
+        content=[mt.TextContent(type="text", text=text)],
+        structured_content={"error": error},
+        is_error=True,
+    )
 
 
 def unknown_tool_message(tool_name: str, available: tuple[str, ...]) -> str:
@@ -162,6 +266,15 @@ _EXAMPLE_REQUEST: dict = {
 
 _BARE_TRANSPORT_MESSAGES = ("Invalid request parameters", "Method not found")
 
+# SDK not-found messages that name the missing item but give no fix.
+_BARE_NOT_FOUND_PREFIXES = ("Unknown prompt", "Resource not found", "Unknown resource")
+
+# Prompts and resources this server actually serves (prompts/list and
+# resources/list are the live source; these constants mirror them for
+# error text). Prices serves no prompts and one skill resource.
+PROMPT_NAMES: tuple[str, ...] = ()
+RESOURCE_URIS: tuple[str, ...] = ("skill://price-tracker-mcp/SKILL.md",)
+
 
 def _json_text(value: object) -> str:
     return json.dumps(value)
@@ -172,6 +285,8 @@ def _is_bare_transport_error(message: str) -> bool:
     if "Hint:" in text:
         return False
     if text in _BARE_TRANSPORT_MESSAGES:
+        return True
+    if text.startswith(_BARE_NOT_FOUND_PREFIXES):
         return True
     return text.startswith("Validation error:") or "pydantic.dev" in text
 
@@ -303,6 +418,39 @@ def _generic_params_rewrite(method: str | None) -> tuple[str, dict]:
     return hinted("Invalid request parameters", hint), {"hint": hint, "example": _EXAMPLE_REQUEST}
 
 
+def _prompts_get_rewrite(original_message: str) -> tuple[str, dict]:
+    if PROMPT_NAMES:
+        example: dict = {"name": PROMPT_NAMES[0], "arguments": {}}
+        hint = (
+            '"params.name" must name one of this server\'s prompts: '
+            f"{', '.join(PROMPT_NAMES)}. Call prompts/list to see each "
+            f"prompt's arguments, then retry. Example: {_json_text(example)}"
+        )
+    else:
+        example = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        hint = (
+            "this server provides no prompts — prompts/list returns an "
+            "empty list, so no prompts/get name is valid here. Call "
+            "prompts/list to confirm, and use tools/list for this "
+            f"server's tools. Example: {_json_text(example)}"
+        )
+    base = original_message.strip()
+    if base in _BARE_TRANSPORT_MESSAGES or "pydantic.dev" in base:
+        base = "Invalid request parameters"
+    return hinted(base, hint), {"hint": hint, "example": example}
+
+
+def _resources_read_rewrite(original_message: str) -> tuple[str, dict]:
+    example: dict = {"uri": RESOURCE_URIS[0]} if RESOURCE_URIS else {"uri": "<resource URI>"}
+    valid = ", ".join(RESOURCE_URIS) if RESOURCE_URIS else "none"
+    hint = (
+        '"params.uri" must name a resource this server provides: '
+        f"{valid}. Call resources/list to see valid URIs, then retry "
+        f"with one of them. Example: {_json_text(example)}"
+    )
+    return hinted(original_message.strip(), hint), {"hint": hint, "example": example}
+
+
 def transport_error_rewrite(
     request_body: bytes | None, code: int, message: str
 ) -> tuple[str, dict] | None:
@@ -325,6 +473,13 @@ def transport_error_rewrite(
     method = context["method"] if context is not None else None
     if method == "tools/call":
         return _tools_call_rewrite(context)
+    if method == "prompts/get":
+        return _prompts_get_rewrite(message)
+    if method == "resources/read" and message.strip().startswith(_BARE_NOT_FOUND_PREFIXES):
+        # Not-found resources/read errors get the resource-specific
+        # hint; other resources/read rejections (e.g. missing uri)
+        # keep the generic params hint below.
+        return _resources_read_rewrite(message)
     if method == "initialize":
         return _initialize_rewrite()
     if isinstance(method, str) and method:
@@ -335,7 +490,13 @@ def transport_error_rewrite(
 
 
 class ErrorHintsMiddleware(Middleware):
-    """Ensure every tool error result carries actionable guidance."""
+    """Ensure every tool error result carries actionable guidance.
+
+    Errors are returned as error results (text + structured ``error``
+    object) rather than raised, so both forms reach the client. The
+    text is unchanged in substance from the raised form: what was
+    wrong, a ``Hint:`` with the valid call shape, and an example.
+    """
 
     def __init__(self, tool_names: tuple[str, ...]) -> None:
         self._tool_names = tool_names
@@ -349,12 +510,25 @@ class ErrorHintsMiddleware(Middleware):
         try:
             return await call_next(context)
         except ValidationError as exc:
-            raise ToolError(validation_message(name, exc)) from exc
-        except NotFoundError as exc:
-            raise ToolError(unknown_tool_message(name, self._tool_names)) from exc
+            problems, structured = _validation_problems(name, exc)
+            usage = TOOL_USAGE.get(name, "")
+            text = f"Invalid arguments for tool '{name}': " + "; ".join(problems) + "."
+            if usage:
+                text = hinted(text, usage)
+            return error_result(name, "invalid_arguments", text, usage, structured)
+        except NotFoundError:
+            text = unknown_tool_message(name, self._tool_names)
+            hint = text.split("Hint: ", 1)[1] if "Hint: " in text else text
+            return error_result(name, "unknown_tool", text, hint)
         except ToolError as exc:
             message = str(exc)
-            usage = TOOL_USAGE.get(name)
-            if usage and "Hint:" not in message:
-                raise ToolError(hinted(message, usage)) from exc
-            raise
+            usage = TOOL_USAGE.get(name, "")
+            if "Hint:" in message:
+                text = message
+                hint = message.split("Hint: ", 1)[1]
+            elif usage:
+                text = hinted(message, usage)
+                hint = usage
+            else:
+                raise
+            return error_result(name, "tool_error", text, hint)

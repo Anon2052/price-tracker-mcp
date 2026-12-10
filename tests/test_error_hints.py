@@ -426,3 +426,108 @@ def test_transport_rewrite_never_touches_payment_responses():
     assert sent[0]["status"] == 402
     assert (b"payment-required", b"dGVzdA==") in sent[0]["headers"]
     assert sent[1]["body"] == challenge
+
+
+# --- Structured error form + plain corrective phrasing (rubric round 3) ---
+# Error results carry the same guidance as machine-readable
+# structuredContent, validation problems read as "must be ..." fix
+# instructions with a valid example, and prompts/resources not-found
+# errors are hinted like every other error surface.
+
+
+def _structured_error(body: dict) -> dict:
+    result = body["result"]
+    assert result["isError"] is True
+    return result["structuredContent"]["error"]
+
+
+def test_missing_url_error_has_structured_form(client):
+    body = _call(client, "check_price", {})
+    err = _structured_error(body)
+    assert err["code"] == "invalid_arguments"
+    assert err["tool"] == "check_price"
+    assert "url" in err["message"]
+    assert "Hint:" in err["message"]
+    assert err["hint"]
+    assert err["example"]["arguments"] == {"url": "https://www.example-store.com/product/123"}
+    assert err["problems"][0]["argument"] == "url"
+
+
+def test_validation_text_uses_plain_corrective_phrasing(client):
+    text = _error_text(_call(client, "check_price", {}))
+    assert "'url' must be a public http(s) URL" in text
+    assert "Valid example:" in text
+    text = _error_text(_call(client, "find_best_price", {"query": "widget", "condition": "banana"}))
+    assert "'condition' must be one of:" in text
+    assert '"new"' in text and '"refurbished"' in text and '"any"' in text
+    assert "Valid example:" in text
+    text = _error_text(_call(client, "find_best_price", {"query": "widget", "max_results": "five"}))
+    assert "'max_results' must be an integer between 1 and 50" in text
+    assert "Valid example: 10" in text
+    assert "unable to parse" not in text  # no raw validator wording
+    text = _error_text(
+        _call(
+            client,
+            "make_affiliate_link",
+            {"url": "https://www.amazon.com/dp/B0EXAMPLE", "tag": "bad tag!"},
+        )
+    )
+    assert "'tag' must be 1-64 characters" in text
+
+
+def test_multi_problem_error_lists_each_argument(client):
+    body = _call(
+        client, "find_best_price", {"query": "widget", "condition": "banana", "max_results": "x"}
+    )
+    err = _structured_error(body)
+    assert {p["argument"] for p in err["problems"]} == {"condition", "max_results"}
+    text = _error_text(body)
+    assert "'condition' must be" in text and "'max_results' must be" in text
+
+
+def test_domain_error_has_structured_form(client):
+    body = _call(client, "check_price", {"url": "ftp://example.com/p"})
+    err = _structured_error(body)
+    assert err["code"] == "tool_error"
+    assert "only http(s)" in err["message"]
+    assert "http" in err["hint"]
+    assert err["example"]["arguments"] == {"url": "https://www.example-store.com/product/123"}
+
+
+def test_unknown_tool_error_has_structured_form(client):
+    body = _call(client, "no_such_tool", {})
+    err = _structured_error(body)
+    assert err["code"] == "unknown_tool"
+    for name in ("check_price", "find_best_price", "make_affiliate_link"):
+        assert name in err["hint"]
+
+
+def test_prompts_get_unknown_prompt_hinted(client):
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "prompts/get",
+            "params": {"name": "nope", "arguments": {}},
+        },
+    )
+    assert r.status_code == 200
+    err = r.json()["error"]
+    assert err["code"] == -32602
+    assert "Unknown prompt" in err["message"]
+    assert "Hint:" in err["message"]
+    assert "prompts/list" in err["data"]["hint"]
+
+
+def test_resources_read_not_found_hinted(client):
+    r = _post(
+        client,
+        {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "file:///nope"}},
+    )
+    assert r.status_code == 200
+    err = r.json()["error"]
+    assert err["code"] == -32602
+    assert "Hint:" in err["message"]
+    assert err["data"]["uri"] == "file:///nope"  # SDK context preserved
+    assert err["data"]["example"] == {"uri": "skill://price-tracker-mcp/SKILL.md"}
