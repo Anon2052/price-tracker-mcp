@@ -47,7 +47,7 @@ def test_server_info_version_matches_registry():
 
     info = _run(go(mcp))
     assert info.name == "price-tracker-mcp"
-    assert info.version == SERVER_VERSION == "4.1.3"
+    assert info.version == SERVER_VERSION == "4.1.4"
     for tool_name, server in TOOL_SERVERS.items():
         tool_info = _run(go(server))
         assert tool_info.name == f"price-tracker-mcp-{tool_name}"
