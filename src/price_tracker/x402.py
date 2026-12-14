@@ -765,7 +765,9 @@ _PRICE_INFO_SCHEMA = {
 }
 
 _PRICE_INFO_EXAMPLE = {
-    "price": 129.99,
+    # Matches the demo product page the example inputs below point at
+    # (_PRODUCT_URL), so executing an example returns this output.
+    "price": 49.99,
     "currency": "USD",
     "title": "Example product",
     "availability": "InStock",
@@ -827,7 +829,14 @@ _BEST_PRICE_EXAMPLE = {
     "notes": [],
 }
 
-_PRODUCT_URL = "https://www.example.com/product"
+#: Example product URL carried by every bazaar example input below.
+#: Directory canary checkers (PayAPI) execute these examples verbatim
+#: after paying, so this MUST be a live, fetchable product page whose
+#: price check_price can extract — the previous example.com placeholder
+#: 404'd, the paid call returned 422, and the listing was rejected even
+#: though payment settled. The demo page serves JSON-LD Product/offers
+#: (price 49.99 USD, InStock), matching _PRICE_INFO_EXAMPLE above.
+_PRODUCT_URL = "https://ioconnex.dev/demo/product"
 
 #: Per-tool discovery metadata for the MCP surface. ``input_schema`` mirrors
 #: the FastMCP-generated argument schema of each tool in mcp_server.py;
@@ -865,7 +874,7 @@ _BAZAAR_TOOLS: dict[str, dict] = {
         },
         "example_args": {"url": _PRODUCT_URL, "tag": "mytag-20", "program": "amazon"},
         "output_schema": {"type": "string"},
-        "output_example": "https://www.example.com/product?tag=mytag-20",
+        "output_example": f"{_PRODUCT_URL}?tag=mytag-20",
     },
     "find_best_price": {
         "description": (
@@ -926,7 +935,7 @@ _BAZAAR_ROUTES: dict[str, dict] = {
             "properties": {"url": {"type": "string"}},
             "required": ["url"],
         },
-        "output_example": {"url": "https://www.example.com/product?tag=mytag-20"},
+        "output_example": {"url": f"{_PRODUCT_URL}?tag=mytag-20"},
     },
     "/best-price": {
         "tool": "find_best_price",

@@ -19,6 +19,7 @@ import jsonschema
 import pytest
 from fastapi.testclient import TestClient
 
+from price_tracker import affiliate as affiliate_mod
 from price_tracker import bestprice as bestprice_mod
 from price_tracker import price as price_mod
 from price_tracker import x402 as x402_mod
@@ -27,7 +28,7 @@ from price_tracker.rest_app import create_app
 from .test_payments import _mock_facilitator, _x_payment_header
 
 PAY_TO = "0xAbC1230000000000000000000000000000000000"
-PRODUCT_URL = "https://www.example.com/product"
+PRODUCT_URL = "https://ioconnex.dev/demo/product"
 
 
 @pytest.fixture(autouse=True)
@@ -599,3 +600,105 @@ def test_log_extension_responses_missing_or_garbage_never_raises(caplog):
     with caplog.at_level("WARNING", logger="price_tracker.x402"):
         x402_mod._log_extension_responses(garbage, "/settle")
     assert "unparseable EXTENSION-RESPONSES header" in caplog.text
+
+
+# --------------------------------- PayAPI canary example inputs (2026-12-14)
+#
+# Regression: bazaar example inputs are executed verbatim by PayAPI's
+# canary checker after payment settles. The examples pointed at
+# https://www.example.com/product, which 404s, so the paid check_price
+# call returned 422 and the listing was rejected. Every example input
+# must therefore target the live demo product page, and executing it
+# must succeed: check_price extracts the demo price from its JSON-LD
+# Product/offers block, and make_affiliate_link tags the demo URL.
+
+
+def _demo_product_html(availability="https://schema.org/InStock"):
+    """Local fixture mirroring the demo page's JSON-LD structure.
+
+    No Open Graph price tags and no price selectors: extraction can
+    only succeed via the JSON-LD Product/offers block, exactly as on
+    https://ioconnex.dev/demo/product. No network is touched.
+    """
+    return f"""<!DOCTYPE html>
+<html><head><title>Demo Product</title>
+<script type="application/ld+json">
+{{"@context": "https://schema.org", "@type": "Product",
+  "name": "Demo Product",
+  "offers": {{"@type": "Offer", "price": "49.99",
+              "priceCurrency": "USD", "availability": "{availability}"}}}}
+</script></head><body><h1>Demo Product</h1></body></html>"""
+
+
+def test_bazaar_example_inputs_point_at_demo_product():
+    import json
+
+    assert x402_mod._PRODUCT_URL == PRODUCT_URL
+    # The metadata tables themselves: MCP example_args + REST body_example.
+    assert x402_mod._BAZAAR_TOOLS["check_price"]["example_args"] == {"url": PRODUCT_URL}
+    assert x402_mod._BAZAAR_TOOLS["make_affiliate_link"]["example_args"]["url"] == PRODUCT_URL
+    assert x402_mod._BAZAAR_ROUTES["/price"]["body_example"] == {"url": PRODUCT_URL}
+    assert x402_mod._BAZAAR_ROUTES["/affiliate"]["body_example"]["url"] == PRODUCT_URL
+    # No placeholder host survives anywhere in the discovery metadata.
+    tables = json.dumps([x402_mod._BAZAAR_TOOLS, x402_mod._BAZAAR_ROUTES])
+    assert "example.com" not in tables
+
+    # Every surface a canary can read the example from: v2 extension
+    # (REST, paid REST alias, MCP) and v1 outputSchema bodyFields.
+    for resource in ("https://prices.ioconnex.dev/price", "https://prices.ioconnex.dev/paid/price"):
+        ext = x402_mod._bazaar_extension(resource, "")
+        _validate_bazaar(ext)
+        assert ext["info"]["input"]["body"] == {"url": PRODUCT_URL}
+    mcp_ext = x402_mod._bazaar_extension(
+        "https://prices.ioconnex.dev/mcp", "", tool_name="check_price"
+    )
+    _validate_bazaar(mcp_ext)
+    assert mcp_ext["info"]["input"]["body"]["params"]["arguments"] == {"url": PRODUCT_URL}
+    v1 = x402_mod._bazaar_output_schema("https://prices.ioconnex.dev/price", "")
+    assert v1["input"]["bodyFields"] == {"url": PRODUCT_URL}
+
+
+def test_bazaar_affiliate_example_is_executable():
+    expected = f"{PRODUCT_URL}?tag=mytag-20"
+    tool = x402_mod._BAZAAR_TOOLS["make_affiliate_link"]
+    assert tool["output_example"] == expected
+    assert affiliate_mod.make_affiliate_link(**tool["example_args"]) == expected
+    route = x402_mod._BAZAAR_ROUTES["/affiliate"]
+    assert route["output_example"] == {"url": expected}
+    assert affiliate_mod.make_affiliate_link(**route["body_example"]) == expected
+
+
+@pytest.mark.parametrize("availability", ["InStock", "https://schema.org/InStock"])
+def test_demo_product_fixture_extracts_price_from_json_ld(availability):
+    info = price_mod.extract_price(_demo_product_html(availability))
+    assert info.price == pytest.approx(49.99)
+    assert info.currency == "USD"
+    assert info.availability == "InStock"
+    assert info.source == "json-ld"
+    # The advertised output example matches what executing the example
+    # input against the demo page returns.
+    output_example = x402_mod._BAZAAR_TOOLS["check_price"]["output_example"]
+    assert output_example["price"] == info.price
+    assert output_example["currency"] == info.currency
+    assert output_example["availability"] == info.availability
+    assert output_example["source"] == info.source
+
+
+def test_check_price_example_input_executes_against_demo_fixture(monkeypatch):
+    # End to end with the network mocked out: the exact URL from the
+    # bazaar example inputs fetches the demo page and extracts 49.99.
+    fetched = []
+
+    def fake_fetch(url, timeout=20):
+        fetched.append(url)
+        return _demo_product_html()
+
+    monkeypatch.setattr(price_mod, "fetch_html", fake_fetch)
+    for example in (
+        x402_mod._BAZAAR_TOOLS["check_price"]["example_args"],
+        x402_mod._BAZAAR_ROUTES["/price"]["body_example"],
+    ):
+        info = price_mod.check_price(example["url"])
+        assert info.price == pytest.approx(49.99)
+        assert info.currency == "USD"
+    assert fetched == [PRODUCT_URL, PRODUCT_URL]
