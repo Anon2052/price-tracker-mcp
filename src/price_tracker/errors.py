@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 TOOL_USAGE: dict[str, str] = {
     "check_price": (
         'check_price takes {"url": "<public http(s) product page URL>"}. '
-        'Example: {"url": "https://www.example-store.com/product/123"}. '
+        'Example: {"url": "https://ioconnex.dev/demo/product"}. '
         "Private, loopback, and other non-public hosts are rejected."
     ),
     "find_best_price": (
@@ -83,7 +83,7 @@ TOOL_PARAM_GUIDANCE: dict[str, dict[str, tuple[str, str]]] = {
     "check_price": {
         "url": (
             "must be a public http(s) URL string of 1-4096 characters",
-            '"https://www.example-store.com/product/123"',
+            '"https://ioconnex.dev/demo/product"',
         ),
     },
     "find_best_price": {
@@ -93,7 +93,7 @@ TOOL_PARAM_GUIDANCE: dict[str, dict[str, tuple[str, str]]] = {
         ),
         "url": (
             "must be a public http(s) URL string of at most 4096 characters",
-            '"https://www.example-store.com/product/123"',
+            '"https://ioconnex.dev/demo/product"',
         ),
         "upc": (
             "must be a string of at most 32 characters (UPC/GTIN/EAN digits)",
@@ -227,7 +227,7 @@ TOOL_NAMES: tuple[str, ...] = ("check_price", "find_best_price", "make_affiliate
 
 # A valid "arguments" object per tool, for structured error examples.
 TOOL_EXAMPLE_ARGUMENTS: dict[str, dict] = {
-    "check_price": {"url": "https://www.example-store.com/product/123"},
+    "check_price": {"url": "https://ioconnex.dev/demo/product"},
     "find_best_price": {"query": "Samsung Galaxy S25 Ultra 256GB", "condition": "new"},
     "make_affiliate_link": {"url": "https://www.amazon.com/dp/B0EXAMPLE", "tag": "mytag-20"},
 }

@@ -815,7 +815,7 @@ _BEST_PRICE_EXAMPLE = {
         "total_if_known": None,
         "availability": "in_stock",
         "condition": "new",
-        "url": "https://www.bestbuy.com/product/example",
+        "url": "https://ioconnex.dev/demo/product",
         "source_api": "bestbuy_products_api",
         "fetched_at": "2026-10-31T00:00:00Z",
         "match_confidence": 1.0,
@@ -832,7 +832,7 @@ _BEST_PRICE_EXAMPLE = {
 #: Example product URL carried by every bazaar example input below.
 #: Directory canary checkers (PayAPI) execute these examples verbatim
 #: after paying, so this MUST be a live, fetchable product page whose
-#: price check_price can extract — the previous example.com placeholder
+#: price check_price can extract — the previous placeholder-host example
 #: 404'd, the paid call returned 422, and the listing was rejected even
 #: though payment settled. The demo page serves JSON-LD Product/offers
 #: (price 49.99 USD, InStock), matching _PRICE_INFO_EXAMPLE above.

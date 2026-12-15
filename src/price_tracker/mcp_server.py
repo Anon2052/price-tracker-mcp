@@ -57,7 +57,7 @@ def check_price(
         Field(
             min_length=1,
             max_length=4096,
-            examples=["https://www.example-store.com/product/123"],
+            examples=["https://ioconnex.dev/demo/product"],
         ),
     ],
 ) -> dict:
@@ -69,7 +69,7 @@ def check_price(
     product across stores (from a product name, a page URL, or a UPC),
     use find_best_price instead.
 
-    Example: {"url": "https://www.example-store.com/product/123"}
+    Example: {"url": "https://ioconnex.dev/demo/product"}
 
     Errors: a non-http(s) URL, a non-public host, an HTTP error
     status, or a page with no machine-readable price returns an
@@ -102,7 +102,7 @@ def find_best_price(
         str,
         Field(
             max_length=4096,
-            examples=["https://www.example-store.com/product/123"],
+            examples=["https://ioconnex.dev/demo/product"],
         ),
     ] = "",
     upc: Annotated[

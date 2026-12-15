@@ -340,7 +340,7 @@ def test_transport_hint_applies_on_per_tool_mount(client):
     assert "Example:" in body["error"]["message"]
     assert body["error"]["data"]["example"] == {
         "name": "check_price",
-        "arguments": {"url": "https://www.example-store.com/product/123"},
+        "arguments": {"url": "https://ioconnex.dev/demo/product"},
     }
 
 
@@ -449,7 +449,7 @@ def test_missing_url_error_has_structured_form(client):
     assert "url" in err["message"]
     assert "Hint:" in err["message"]
     assert err["hint"]
-    assert err["example"]["arguments"] == {"url": "https://www.example-store.com/product/123"}
+    assert err["example"]["arguments"] == {"url": "https://ioconnex.dev/demo/product"}
     assert err["problems"][0]["argument"] == "url"
 
 
@@ -491,7 +491,7 @@ def test_domain_error_has_structured_form(client):
     assert err["code"] == "tool_error"
     assert "only http(s)" in err["message"]
     assert "http" in err["hint"]
-    assert err["example"]["arguments"] == {"url": "https://www.example-store.com/product/123"}
+    assert err["example"]["arguments"] == {"url": "https://ioconnex.dev/demo/product"}
 
 
 def test_unknown_tool_error_has_structured_form(client):
