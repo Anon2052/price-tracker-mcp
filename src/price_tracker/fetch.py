@@ -115,14 +115,14 @@ def _validate_url(url: str) -> tuple[urllib.parse.ParseResult, str]:
         raise FetchError(
             hinted(
                 f"URL: malformed ({exc})",
-                "pass a complete http(s) URL with a hostname, e.g. https://example.com/page",
+                "pass a complete http(s) URL with a hostname, e.g. https://ioconnex.dev/demo/product",
             )
         ) from exc
     if parts.scheme not in ("http", "https"):
         raise FetchError(
             hinted(
                 "URL: only http(s) URLs are allowed",
-                "use an http:// or https:// URL, e.g. https://example.com/page",
+                "use an http:// or https:// URL, e.g. https://ioconnex.dev/demo/product",
             )
         )
     host = parts.hostname or ""
@@ -130,7 +130,7 @@ def _validate_url(url: str) -> tuple[urllib.parse.ParseResult, str]:
         raise FetchError(
             hinted(
                 "URL: missing hostname",
-                "include the host in the URL, e.g. https://example.com/page",
+                "include the host in the URL, e.g. https://ioconnex.dev/demo/product",
             )
         )
     try:
