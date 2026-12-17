@@ -613,6 +613,13 @@ def price_to_credits(price: Decimal) -> float:
 # --------------------------------------------------------------------------
 # Discovery manifest (/.well-known/x402.json)
 
+# Canonical public origin for absolute discovery URLs. x402-conformance
+# P10 checks that /.well-known/x402 lists the paid URL itself (absolute,
+# on this host) — path-only entries are invisible to it. Hardcoded to the
+# canonical host rather than derived from the request Host header, so a
+# spoofed/aliased Host can never make the manifest list off-host URLs.
+PUBLIC_BASE_URL = "https://prices.ioconnex.dev"
+
 
 def build_discovery_manifest() -> dict:
     """Public x402 discovery manifest.
@@ -634,6 +641,7 @@ def build_discovery_manifest() -> dict:
         tools[tool] = {
             "price_usdc": str(tool_price_usdc(tool)),
             "rest_path": rest_path,
+            "url": f"{PUBLIC_BASE_URL}{rest_path}" if rest_path else None,
             "description": TOOL_DESCRIPTIONS.get(tool, tool),
         }
     # One entry per REST path in REST_TOOL_MAP (the /paid/* aliases ride
@@ -647,6 +655,7 @@ def build_discovery_manifest() -> dict:
         {
             "type": "http",
             "path": rest_path,
+            "url": f"{PUBLIC_BASE_URL}{rest_path}",
             "method": "POST",
             "tool": tool,
             "price_usdc": str(tool_price_usdc(tool)),
@@ -657,6 +666,7 @@ def build_discovery_manifest() -> dict:
         {
             "type": "mcp",
             "path": f"/paid/mcp/{tool}",
+            "url": f"{PUBLIC_BASE_URL}/paid/mcp/{tool}",
             "method": "POST",
             "tool": tool,
             "price_usdc": str(tool_price_usdc(tool)),

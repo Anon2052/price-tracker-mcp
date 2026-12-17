@@ -184,6 +184,36 @@ def _parse_per_minute(limit: str) -> int:
         return 60
 
 
+class _HstsMiddleware:
+    """Strict-Transport-Security on every HTTP response.
+
+    Pure-ASGI and registered outermost (last ``add_middleware`` call), so
+    402 challenges, 429s, and error responses carry it too — not just
+    successful routes. No ``includeSubDomains``: this host must not
+    dictate policy for sibling ioconnex.dev subdomains. Sent
+    unconditionally (browsers ignore HSTS over plain HTTP) so the header
+    survives proxy scheme translation; an existing header is never
+    duplicated or overwritten.
+    """
+
+    def __init__(self, app) -> None:  # noqa: ANN001, ANN204
+        self._app = app
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001, ANN202
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def send_with_hsts(message) -> None:  # noqa: ANN001, ANN202
+            if message.get("type") == "http.response.start":
+                headers = message.setdefault("headers", [])
+                if not any(k.lower() == b"strict-transport-security" for k, _ in headers):
+                    headers.append((b"strict-transport-security", b"max-age=31536000"))
+            await send(message)
+
+        await self._app(scope, receive, send_with_hsts)
+
+
 class _McpRateLimitMiddleware:
     """Per-IP sliding-window rate limiter for the mounted MCP sub-app (H-5).
 
@@ -777,6 +807,10 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             include_in_schema=False,
         )
     )
+
+    # HSTS outermost: last add_middleware = outermost in Starlette, so
+    # every response (402/429/errors included) carries the header.
+    app.add_middleware(_HstsMiddleware)
 
     return app
 
