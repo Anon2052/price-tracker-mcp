@@ -125,3 +125,29 @@ def test_manifest_carries_tool_rest_paths_and_descriptions(client):
     for tool, info in body["tools"].items():
         assert info["rest_path"] == next(p for p, t in x402_mod.REST_TOOL_MAP.items() if t == tool)
         assert info["description"] == x402_mod.TOOL_DESCRIPTIONS[tool]
+
+
+def test_manifest_resources_carry_absolute_urls(client):
+    # x402-conformance P10: /.well-known/x402 must list the paid URL
+    # itself (absolute, on this host) — path-only entries find 0 routes.
+    body = _manifest(client.get("/.well-known/x402"))
+    assert body["resources"], "manifest lists no resources"
+    for resource in body["resources"]:
+        assert resource["url"] == f"https://prices.ioconnex.dev{resource['path']}"
+    urls = {r["url"] for r in body["resources"]}
+    assert "https://prices.ioconnex.dev/paid/price" in urls
+    assert "https://prices.ioconnex.dev/paid/best-price" in urls
+    assert "https://prices.ioconnex.dev/paid/affiliate" in urls
+    assert "https://prices.ioconnex.dev/paid/mcp/check_price" in urls
+
+
+def test_manifest_tools_carry_absolute_urls(client):
+    body = _manifest(client.get("/.well-known/x402"))
+    for info in body["tools"].values():
+        assert info["url"] == f"https://prices.ioconnex.dev{info['rest_path']}"
+
+
+def test_hsts_header_on_responses(client):
+    for path in ("/.well-known/x402", "/health"):
+        r = client.get(path)
+        assert r.headers["strict-transport-security"] == "max-age=31536000"
