@@ -706,7 +706,7 @@ def build_discovery_manifest() -> dict:
             else "x402 payments go live after business entity setup; currently disabled."
         ),
         "service": "price-tracker-mcp",
-        "version": X402_VERSION,
+        "version": X402_V2_VERSION,
         # Challenges are emitted as true x402 v2 (PAYMENT-REQUIRED header);
         # v1 payments via X-Payment remain accepted.
         "x402_versions": list(SUPPORTED_X402_VERSIONS),
